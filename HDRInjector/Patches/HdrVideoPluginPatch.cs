@@ -1,45 +1,58 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Reflection;
 using HarmonyLib;
-using YukkuriMovieMaker.Commons;
-using YukkuriMovieMaker.Plugin;
-using YukkuriMovieMaker.Plugin.FileSource;
 using HDRInjector.FileSource;
 using HDRInjector.Settings;
+using YukkuriMovieMaker.Plugin;
+using YukkuriMovieMaker.Plugin.FileSource;
 
 namespace HDRInjector.Patches;
 
 /// <summary>
-/// VideoFileSourceFactory.Create に HDR 動画検出パッチを適用する。
-/// 標準プラグインが動画を読み込んでも、FFprobe で HDR メタデータを検出し、
-/// HDR動画の場合は HdrVideoFileSource に置き換える。
+/// PluginLoader.VideoFileSourcePlugins の列挙順で HdrVideoFileSourcePlugin を最優先にするパッチ。
+/// YMM4 標準の VideoFileSourceFactory / CachedVideoFileSource / CacheProvider のキャッシュ機構をそのまま活かしつつ、
+/// HDR 動画に対して SDR デコーダを重複生成しないようにする。
 /// </summary>
 internal static class HdrVideoPluginPatch
 {
+    private static readonly object CacheLock = new();
+    private static IEnumerable<IVideoFileSourcePlugin>? lastSource;
+    private static IVideoFileSourcePlugin[]? cachedOrdered;
+
+    private static readonly FieldInfo? OrderedVideoField =
+        typeof(PluginLoader).GetField("orderedVideoSourcePlugins", BindingFlags.Static | BindingFlags.NonPublic);
+
     public static void Apply(Harmony harmony)
     {
         try
         {
-            var createMethod = typeof(VideoFileSourceFactory).GetMethod(
-                "Create",
-                BindingFlags.Static | BindingFlags.Public,
-                null,
-                new[] { typeof(IGraphicsDevices), typeof(string) },
-                null
-            );
+            var prop = typeof(PluginLoader).GetProperty(
+                nameof(PluginLoader.VideoFileSourcePlugins),
+                BindingFlags.Static | BindingFlags.Public);
+            var getter = prop?.GetGetMethod();
 
-            if (createMethod == null)
+            if (getter != null)
             {
-                Debug.WriteLine("[HDRInjector][HdrPlugin] VideoFileSourceFactory.Create not found.");
-                return;
+                var postfix = typeof(HdrVideoPluginPatch).GetMethod(
+                    nameof(Postfix), BindingFlags.Static | BindingFlags.NonPublic);
+                harmony.Patch(getter, postfix: new HarmonyMethod(postfix));
             }
 
-            var postfix = typeof(HdrVideoPluginPatch).GetMethod(
-                nameof(Postfix), BindingFlags.Static | BindingFlags.NonPublic);
+            var updateOrder = typeof(PluginLoader).GetMethod(
+                "UpdatePluginOrder",
+                BindingFlags.Static | BindingFlags.NonPublic);
+            if (updateOrder != null)
+            {
+                var orderPostfix = typeof(HdrVideoPluginPatch).GetMethod(
+                    nameof(UpdateOrderPostfix), BindingFlags.Static | BindingFlags.NonPublic);
+                harmony.Patch(updateOrder, postfix: new HarmonyMethod(orderPostfix));
+            }
 
-            harmony.Patch(createMethod, postfix: new HarmonyMethod(postfix));
-            Debug.WriteLine("[HDRInjector][HdrPlugin] Patch installed on VideoFileSourceFactory.Create.");
+            ReorderStaticField();
+            Debug.WriteLine("[HDRInjector][HdrPlugin] Patch installed on PluginLoader.VideoFileSourcePlugins & UpdatePluginOrder.");
         }
         catch (Exception ex)
         {
@@ -47,55 +60,67 @@ internal static class HdrVideoPluginPatch
         }
     }
 
-    /// <summary>
-    /// VideoFileSourceFactory.Create の postfix。
-    /// 常に FFprobe で HDR メタデータを検出し、HDR動画なら標準プラグインの結果を置き換える。
-    /// </summary>
-    private static void Postfix(ref IVideoFileSource? __result, IGraphicsDevices devices, string filePath)
+    private static void UpdateOrderPostfix()
     {
-        if (!HdrInjectorSettings.Default.EnableHdr) return;
-        try
-        {
-            // HDR メタデータを検出
-            var hdrInfo = HdrVideoFileSourcePlugin.DetectHdrMetadata(filePath);
+        ReorderStaticField();
+    }
 
-            if (hdrInfo == null)
+    private static void ReorderStaticField()
+    {
+        if (!HdrInjectorSettings.Default.EnableHdr || OrderedVideoField == null)
+            return;
+
+        if (OrderedVideoField.GetValue(null) is IVideoFileSourcePlugin[] current
+            && TryMovePreferredFirst(current, static p => p is HdrVideoFileSourcePlugin, out var reordered))
+        {
+            OrderedVideoField.SetValue(null, reordered);
+        }
+    }
+
+    internal static bool TryMovePreferredFirst<T>(T[] array, Func<T, bool> isPreferred, out T[] reordered)
+    {
+        reordered = array;
+        if (array.Length <= 1 || isPreferred(array[0]))
+            return false;
+
+        int preferredIndex = Array.FindIndex(array, p => isPreferred(p));
+        if (preferredIndex <= 0)
+            return false;
+
+        var copy = new T[array.Length];
+        copy[0] = array[preferredIndex];
+        Array.Copy(array, 0, copy, 1, preferredIndex);
+        if (preferredIndex + 1 < array.Length)
+            Array.Copy(array, preferredIndex + 1, copy, preferredIndex + 1, array.Length - preferredIndex - 1);
+
+        reordered = copy;
+        return true;
+    }
+
+    private static void Postfix(ref IEnumerable<IVideoFileSourcePlugin> __result)
+    {
+        if (!HdrInjectorSettings.Default.EnableHdr || __result == null)
+            return;
+
+        lock (CacheLock)
+        {
+            if (ReferenceEquals(__result, lastSource) && cachedOrdered != null)
             {
-                // SDR 動画
-                Debug.WriteLine($"[HDRInjector][HdrPlugin] SDR video (no HDR metadata): {System.IO.Path.GetFileName(filePath)}");
+                __result = cachedOrdered;
                 return;
             }
 
-            Debug.WriteLine($"[HDRInjector][HdrPlugin] *** HDR video detected ***: {System.IO.Path.GetFileName(filePath)}" +
-                            $" | Transfer={hdrInfo.Value.TransferFunction}, ColorSpace={hdrInfo.Value.ColorSpace}");
-
-            // 標準プラグインの結果を破棄
-            if (__result != null)
+            var array = __result as IVideoFileSourcePlugin[] ?? __result.ToArray();
+            if (!TryMovePreferredFirst(array, static p => p is HdrVideoFileSourcePlugin, out var reordered))
             {
-                Debug.WriteLine($"[HDRInjector][HdrPlugin] Disposing standard SDR source, replacing with HDR source");
-                try { __result.Dispose(); } catch { }
-                __result = null;
+                lastSource = __result;
+                cachedOrdered = array;
+                return;
             }
 
-            // HDR 動画ソースを作成
-            var context = devices.CreateContext();
-            try
-            {
-                var hdrSource = new HdrVideoFileSource(context, filePath, hdrInfo.Value, ownsDevicesContext: true);
-                __result = hdrSource;
-                Debug.WriteLine($"[HDRInjector][HdrPlugin] HDR video source created: {System.IO.Path.GetFileName(filePath)}" +
-                                $" | Mode={hdrInfo.Value.TransferFunction} | ownsContext=true");
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"[HDRInjector][HdrPlugin] HDR source creation failed: {ex.Message}");
-                context.Dispose();
-                // 作成失敗時は __result が null のままになる（動画なし）
-            }
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[HDRInjector][HdrPlugin] Postfix error: {ex.Message}");
+            lastSource = __result;
+            cachedOrdered = reordered;
+            __result = reordered;
         }
     }
 }

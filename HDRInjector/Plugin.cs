@@ -29,8 +29,12 @@ public class HdrColorStudioPlugin : IPlugin
                 Patches.HdrExportRenderTargetPatch.Apply(harmony);
                 Patches.DrawingEffectClampPatch.Apply(harmony);
                 Patches.HdrVideoPluginPatch.Apply(harmony);
+                Patches.HdrImagePluginPatch.Apply(harmony);
+                Patches.HdrPngSaveMenuPatch.Apply(harmony);
+                Patches.SdrImageSavePatch.Apply(harmony);
                 Patches.HdrPreviewPatch.Apply(harmony);
                 Patches.HdrPlayerDrawPatch.Apply(harmony);
+                Patches.FFmpegAudioSeekPatch.Apply(harmony);
 
                 System.Diagnostics.Debug.WriteLine("[HDRInjector] HDR feature is ENABLED. HDR pipeline patches applied.");
             }

@@ -19,24 +19,39 @@ internal class HdrToneMappingCustomEffect : D2D1CustomShaderEffectBase
     public float Gamma { set => SetValue((int)Props.Gamma, value); }
     public float Contrast { set => SetValue((int)Props.Contrast, value); }
     public float Saturation { set => SetValue((int)Props.Saturation, value); }
+    public float MaxLuminanceNits { set => SetValue((int)Props.MaxLuminanceNits, value); }
+    public float HighlightRolloff { set => SetValue((int)Props.HighlightRolloff, value); }
+    public float Temperature { set => SetValue((int)Props.Temperature, value); }
+    public float SdrWhiteNits { set => SetValue((int)Props.SdrWhiteNits, Math.Max(1.0f, value)); }
 
-    public HdrToneMappingCustomEffect(IGraphicsDevicesAndContext devices) : base(Create<EffectImpl>(devices)) { }
+    public HdrToneMappingCustomEffect(IGraphicsDevicesAndContext devices) : base(Create<EffectImpl>(devices))
+    {
+        Patches.DrawingEffectClampPatch.SetPrecision16Float(this);
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ConstantBuffer
     {
-        public float Exposure;      // 4 bytes
-        public float Gamma;         // 4 bytes
-        public float Contrast;      // 4 bytes
-        public float Saturation;    // 4 bytes -> 16 bytes
+        public float Exposure;         // 4 bytes
+        public float Gamma;            // 4 bytes
+        public float Contrast;         // 4 bytes
+        public float Saturation;       // 4 bytes
+        public float MaxLuminanceNits; // 4 bytes
+        public float HighlightRolloff; // 4 bytes
+        public float Temperature;      // 4 bytes
+        public float SdrWhiteNits;     // 4 bytes -> 32 bytes
     }
 
     private enum Props
     {
-        Exposure,
-        Gamma,
-        Contrast,
-        Saturation
+        Exposure = 0,
+        Gamma = 1,
+        Contrast = 2,
+        Saturation = 3,
+        MaxLuminanceNits = 4,
+        HighlightRolloff = 5,
+        Temperature = 6,
+        SdrWhiteNits = 7
     }
 
     [CustomEffect(1)]
@@ -64,7 +79,11 @@ internal class HdrToneMappingCustomEffect : D2D1CustomShaderEffectBase
                 Exposure = 0.0f,
                 Gamma = 1.0f,
                 Contrast = 1.0f,
-                Saturation = 1.0f
+                Saturation = 1.0f,
+                MaxLuminanceNits = 0.0f,
+                HighlightRolloff = 0.0f,
+                Temperature = 0.0f,
+                SdrWhiteNits = 200.0f
             };
         }
 
@@ -129,5 +148,17 @@ internal class HdrToneMappingCustomEffect : D2D1CustomShaderEffectBase
 
         [CustomEffectProperty(PropertyType.Float, (int)Props.Saturation)]
         public float Saturation { get => constants.Saturation; set { constants.Saturation = value; UpdateConstants(); } }
+
+        [CustomEffectProperty(PropertyType.Float, (int)Props.MaxLuminanceNits)]
+        public float MaxLuminanceNits { get => constants.MaxLuminanceNits; set { constants.MaxLuminanceNits = value; UpdateConstants(); } }
+
+        [CustomEffectProperty(PropertyType.Float, (int)Props.HighlightRolloff)]
+        public float HighlightRolloff { get => constants.HighlightRolloff; set { constants.HighlightRolloff = value; UpdateConstants(); } }
+
+        [CustomEffectProperty(PropertyType.Float, (int)Props.Temperature)]
+        public float Temperature { get => constants.Temperature; set { constants.Temperature = value; UpdateConstants(); } }
+
+        [CustomEffectProperty(PropertyType.Float, (int)Props.SdrWhiteNits)]
+        public float SdrWhiteNits { get => constants.SdrWhiteNits; set { constants.SdrWhiteNits = Math.Max(1.0f, value); UpdateConstants(); } }
     }
 }

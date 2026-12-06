@@ -6,18 +6,13 @@ namespace HDRInjector.FileWriter;
 
 /// <summary>
 /// Injects HDR10 static metadata into the first HEVC access unit as PREFIX SEI.
-/// This is used because the bundled FFmpeg/NVENC build does not expose the HDR10
-/// master_display / max_cll encoder options.
+/// Streams the payload after the insertion point so >2GB exports work with minimal memory.
 /// </summary>
-internal static class Hdr10SeiInjector
+public static class Hdr10SeiInjector
 {
-    // ITU-T H.265 / HEVC SEI payload types.
     private const int MasteringDisplayColourVolumePayloadType = 137;
     private const int ContentLightLevelInfoPayloadType = 144;
 
-    // Default declared mastering display profile used by this prototype:
-    // BT.2020 primaries, D65 white point, 1000 nit max, 0.0001 nit min.
-    // These are metadata declarations, not a measurement of the user's physical display.
     private const double RedX = 0.708;
     private const double RedY = 0.292;
     private const double GreenX = 0.170;
@@ -36,8 +31,8 @@ internal static class Hdr10SeiInjector
         double masteringMinNits = 0.0001,
         Action<string>? log = null)
     {
-        byte[] input = File.ReadAllBytes(inputPath);
-        if (input.Length == 0)
+        using var inputFs = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (inputFs.Length == 0)
             throw new InvalidOperationException("HDR10メタデータ注入対象のHEVCストリームが空です。");
 
         byte[] masterDisplayPayload = BuildMasteringDisplayPayload(masteringMaxNits, masteringMinNits);
@@ -46,17 +41,39 @@ internal static class Hdr10SeiInjector
         byte[] contentLightPayload = BuildContentLightPayload(maxCll, maxFall);
         byte[] seiNal = BuildPrefixSeiNal(masterDisplayPayload, contentLightPayload);
 
-        int insertAt = FindFirstVclInsertionPoint(input);
+        // Read enough of the header to locate the first VCL NAL (usually within the first few KB).
+        int headerReadLen = (int)Math.Min(inputFs.Length, 4 * 1024 * 1024);
+        byte[] headerBuf = new byte[headerReadLen];
+        int totalHeaderRead = 0;
+        while (totalHeaderRead < headerReadLen)
+        {
+            int read = inputFs.Read(headerBuf, totalHeaderRead, headerReadLen - totalHeaderRead);
+            if (read <= 0) break;
+            totalHeaderRead += read;
+        }
+
+        int insertAt = FindFirstVclInsertionPoint(headerBuf.AsSpan(0, totalHeaderRead));
         if (insertAt < 0)
             throw new InvalidOperationException("HEVCストリームから最初のVCL NALを見つけられませんでした。");
 
-        using var fs = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None);
-        fs.Write(input, 0, insertAt);
-        fs.Write(seiNal, 0, seiNal.Length);
-        fs.Write(input, insertAt, input.Length - insertAt);
+        using var outputFs = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None);
+        if (insertAt > 0)
+            outputFs.Write(headerBuf, 0, insertAt);
+
+        outputFs.Write(seiNal, 0, seiNal.Length);
+
+        if (totalHeaderRead > insertAt)
+            outputFs.Write(headerBuf, insertAt, totalHeaderRead - insertAt);
+
+        // Stream the rest of the file in 1MB chunks.
+        byte[] copyBuf = new byte[1024 * 1024];
+        int bytesRead;
+        while ((bytesRead = inputFs.Read(copyBuf, 0, copyBuf.Length)) > 0)
+        {
+            outputFs.Write(copyBuf, 0, bytesRead);
+        }
 
         log?.Invoke($"[HDRInjector][HDRWriter] Injected HDR10 PREFIX SEI: MDCV + CLL(MaxCLL={maxCll}, MaxFALL={maxFall}) at byte={insertAt}");
-        log?.Invoke($"[HDRInjector][HDRWriter] MDCV: BT.2020 primaries / D65 / Max={masteringMaxNits:0.####} nits / Min={masteringMinNits:0.####} nits");
     }
 
     private static ushort ClampLightLevel(float nits)
@@ -68,7 +85,7 @@ internal static class Hdr10SeiInjector
 
     private static byte[] BuildMasteringDisplayPayload(double maxMasteringNits, double minMasteringNits)
     {
-        // HEVC Mastering Display Colour Volume uses G, B, R ordering.
+        // HEVC Mastering Display Colour Volume uses G, B, R, W ordering.
         using var ms = new MemoryStream(24);
         WriteBe16(ms, ToChromaticity(GreenX));
         WriteBe16(ms, ToChromaticity(GreenY));
@@ -96,14 +113,10 @@ internal static class Hdr10SeiInjector
         using var rbsp = new MemoryStream();
         WriteSeiMessage(rbsp, MasteringDisplayColourVolumePayloadType, masteringDisplayPayload);
         WriteSeiMessage(rbsp, ContentLightLevelInfoPayloadType, contentLightPayload);
-
-        // rbsp_trailing_bits()
         rbsp.WriteByte(0x80);
 
         byte[] rbspEscaped = AddEmulationPrevention(rbsp.ToArray());
 
-        // HEVC NAL header: nal_unit_type = PREFIX_SEI_NUT (39), layer_id=0,
-        // temporal_id_plus1=1. Annex-B start code is 4 bytes.
         var nal = new List<byte>(4 + 2 + rbspEscaped.Length)
         {
             0x00, 0x00, 0x00, 0x01,
@@ -150,41 +163,31 @@ internal static class Hdr10SeiInjector
         return output.ToArray();
     }
 
-    private static int FindFirstVclInsertionPoint(byte[] annexB)
+    private static int FindFirstVclInsertionPoint(ReadOnlySpan<byte> annexB)
     {
-        var nals = EnumerateNals(annexB);
-        foreach (var nal in nals)
+        int pos = 0;
+        while (TryFindStartCode(annexB, pos, out int start, out int payload))
         {
-            if (nal.EndOffset - nal.StartOffset < 3)
-                continue;
+            int nextSearch = payload + 2;
+            int end = annexB.Length;
+            if (TryFindStartCode(annexB, nextSearch, out int nextStart, out _))
+                end = nextStart;
 
-            int nalType = (annexB[nal.PayloadOffset] >> 1) & 0x3F;
-            if (nalType <= 31)
-                return nal.StartOffset;
+            if (end - start >= 3 && payload < annexB.Length)
+            {
+                int nalType = (annexB[payload] >> 1) & 0x3F;
+                if (nalType <= 31)
+                    return start;
+            }
+
+            if (end >= annexB.Length)
+                break;
+            pos = end;
         }
         return -1;
     }
 
-    private readonly record struct NalInfo(int StartOffset, int PayloadOffset, int EndOffset);
-
-    private static IEnumerable<NalInfo> EnumerateNals(byte[] data)
-    {
-        int pos = 0;
-        while (TryFindStartCode(data, pos, out int start, out int payload))
-        {
-            int nextSearch = payload + 2;
-            int end = data.Length;
-            if (TryFindStartCode(data, nextSearch, out int nextStart, out _))
-                end = nextStart;
-
-            yield return new NalInfo(start, payload, end);
-            if (end >= data.Length)
-                yield break;
-            pos = end;
-        }
-    }
-
-    private static bool TryFindStartCode(byte[] data, int from, out int start, out int payload)
+    private static bool TryFindStartCode(ReadOnlySpan<byte> data, int from, out int start, out int payload)
     {
         for (int i = Math.Max(0, from); i + 3 < data.Length; i++)
         {
@@ -207,9 +210,7 @@ internal static class Hdr10SeiInjector
     }
 
     private static ushort ToChromaticity(double value) => (ushort)Math.Clamp(Math.Round(value * 50000.0), 0.0, ushort.MaxValue);
-
     private static uint ToMaxLuminance(double nits) => (uint)Math.Clamp(Math.Round(nits * 10000.0), 0.0, uint.MaxValue);
-
     private static uint ToMinLuminance(double nits) => (uint)Math.Clamp(Math.Round(nits * 10000.0), 0.0, uint.MaxValue);
 
     private static void WriteBe16(Stream stream, ushort value)

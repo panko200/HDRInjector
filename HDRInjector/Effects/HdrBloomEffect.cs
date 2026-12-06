@@ -172,14 +172,13 @@ public class HdrBloomEffectProcessor : VideoEffectProcessorBase
                 Optimization = GaussianBlurOptimization.Quality,
                 BorderMode = BorderMode.Soft
             };
-            // ClampOutput = false を直接設定（Vorticeプロパティ未公開のため、プロパティIDで設定）
-            // D2D1_GAUSSIANBLUR_PROP_CLAMP_OUTPUT = 3
-            try { blurLevels[i].SetValue(3, 0.0f); } catch { }
+            Patches.DrawingEffectClampPatch.SetPrecision16Float(blurLevels[i]);
             disposer.Collect(blurLevels[i]);
         }
 
         multiBlurComposite = new Composite(dc);
         multiBlurComposite.Mode = CompositeMode.SourceOver;
+        Patches.DrawingEffectClampPatch.SetPrecision16Float(multiBlurComposite);
         for (int i = 0; i < blurLevels.Length; i++)
         {
             multiBlurComposite.SetInput(i, blurLevels[i].Output, (RawBool)true);

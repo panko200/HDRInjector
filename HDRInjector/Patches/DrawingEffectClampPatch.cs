@@ -1,5 +1,6 @@
 using System;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using HarmonyLib;
 using SharpGen.Runtime;
 using Vortice.Direct2D1;
@@ -10,12 +11,26 @@ using HDRInjector.Settings;
 namespace HDRInjector.Patches;
 
 /// <summary>
-/// YMM4 の DrawingEffect が持つ D2D 組み込みエフェクトの ClampOutput を false に設定するパッチ。
-/// ClampOutput は BOOL 型プロパティのため、PropertyType.Bool で直接設定する。
-/// 対象のエフェクトが ClampOutput をサポートしていない場合は静かにスキップする。
+/// Direct2D エフェクトグラフ全体のバッファ精度を 16bit Float に昇格し、
+/// DrawingEffect (opacityEffect) の ClampOutput を false に設定するパッチ。
+/// SDR 動画 (8bit UNorm ビットマップ入力) に HDR エフェクトを重ねた際、
+/// Direct2D が下流ノードを 8bit UNorm へダウングレードして 1.0 でクランプする問題を防ぐ。
 /// </summary>
 internal static class DrawingEffectClampPatch
 {
+    private static readonly ConditionalWeakTable<object, object> PromotedVideoSources = new();
+    private static readonly object PromotedSentinel = new();
+
+    private static readonly Type? VideoSourceType =
+        AccessTools.TypeByName("YukkuriMovieMaker.Player.Video.Items.VideoSource, YukkuriMovieMaker");
+    private static readonly FieldInfo? VideoSourceInnerField =
+        VideoSourceType?.GetField("source", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private static readonly Type? CachedVideoFileSourceType =
+        AccessTools.TypeByName("YukkuriMovieMaker.Plugin.CachedVideoFileSource, YukkuriMovieMaker.Plugin");
+    private static readonly FieldInfo? CachedResourceField =
+        CachedVideoFileSourceType?.GetField("resource", BindingFlags.Instance | BindingFlags.NonPublic);
+
     public static void Apply(Harmony harmony)
     {
         try
@@ -28,21 +43,59 @@ internal static class DrawingEffectClampPatch
                 null
             );
 
-            if (createEffectMethod == null)
+            if (createEffectMethod != null)
+            {
+                var postfix = typeof(DrawingEffectClampPatch).GetMethod(
+                    nameof(Postfix), BindingFlags.Static | BindingFlags.NonPublic);
+                harmony.Patch(createEffectMethod, postfix: new HarmonyMethod(postfix));
+                System.Diagnostics.Debug.WriteLine("[HDRInjector][DrawClamp] Patch installed on DrawingEffect.CreateEffect.");
+            }
+            else
             {
                 System.Diagnostics.Debug.WriteLine("[HDRInjector][DrawClamp] DrawingEffect.CreateEffect not found.");
-                return;
             }
 
-            var postfix = typeof(DrawingEffectClampPatch).GetMethod(
-                nameof(Postfix), BindingFlags.Static | BindingFlags.NonPublic);
-
-            harmony.Patch(createEffectMethod, postfix: new HarmonyMethod(postfix));
-            System.Diagnostics.Debug.WriteLine("[HDRInjector][DrawClamp] Patch installed on DrawingEffect.CreateEffect.");
+            var vsUpdate = VideoSourceType?.GetMethod(
+                "Update",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            if (vsUpdate != null)
+            {
+                var vsPostfix = typeof(DrawingEffectClampPatch).GetMethod(
+                    nameof(VideoSourceUpdatePostfix), BindingFlags.Static | BindingFlags.NonPublic);
+                harmony.Patch(vsUpdate, postfix: new HarmonyMethod(vsPostfix));
+                System.Diagnostics.Debug.WriteLine("[HDRInjector][DrawClamp] Patch installed on VideoSource.Update (FP16 precision promotion).");
+            }
         }
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine($"[HDRInjector][DrawClamp] Apply error: {ex}");
+        }
+    }
+
+    internal static unsafe void SetPrecision16Float(ID2D1Effect? effect)
+    {
+        if (effect == null) return;
+        try
+        {
+            int precision = (int)BufferPrecision.PerChannel16Float;
+            effect.SetValue((int)Property.Precision, PropertyType.Enum, &precision, sizeof(int));
+        }
+        catch
+        {
+        }
+    }
+
+    internal static unsafe void SetColorMatrixClampOutputFalse(ID2D1Effect? effect)
+    {
+        if (effect == null) return;
+        try
+        {
+            // D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT = 2
+            int falseVal = 0;
+            effect.SetValue(2, PropertyType.Bool, &falseVal, sizeof(int));
+        }
+        catch
+        {
         }
     }
 
@@ -52,70 +105,85 @@ internal static class DrawingEffectClampPatch
         try
         {
             var type = __instance.GetType();
-            TrySetClampOutput(type, __instance, "zoomEffect", "AffineTransform2D");
-            TrySetClampOutput(type, __instance, "cropEffect", "Crop");
-            TrySetClampOutput(type, __instance, "renderEffect", "Transform3D");
-            TrySetClampOutput(type, __instance, "opacityEffect", "ColorMatrix");
+            PromoteFieldEffect(type, __instance, "zoomEffect");
+            PromoteFieldEffect(type, __instance, "cropEffect");
+            PromoteFieldEffect(type, __instance, "renderEffect");
+            var opacity = PromoteFieldEffect(type, __instance, "opacityEffect");
+            SetColorMatrixClampOutputFalse(opacity);
         }
         catch
         {
-            // DrawingEffect の内部構造が予期と異なる場合は無視
         }
     }
 
-    private static void TrySetClampOutput(Type type, object instance, string fieldName, string effectName)
+    private static void VideoSourceUpdatePostfix(object __instance)
+    {
+        if (!HdrInjectorSettings.Default.EnableHdr || VideoSourceInnerField == null)
+            return;
+
+        try
+        {
+            object? source = VideoSourceInnerField.GetValue(__instance);
+            if (source == null)
+                return;
+
+            object inner = UnwrapCachedVideoSource(source);
+            if (PromotedVideoSources.TryGetValue(inner, out _))
+                return;
+
+            PromotedVideoSources.TryAdd(inner, PromotedSentinel);
+
+            var t = inner.GetType();
+            PromoteFieldEffect(t, inner, "centeringEffect");
+            PromoteFieldEffect(t, inner, "premultiplyEffect");
+            PromoteFieldEffect(t, inner, "cropEffect");
+
+            var sampleSourceField = t.GetField("sampleSource", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            if (sampleSourceField?.GetValue(inner) is object sampleSource)
+            {
+                PromoteFieldEffect(sampleSource.GetType(), sampleSource, "effect");
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static object UnwrapCachedVideoSource(object source)
+    {
+        try
+        {
+            if (CachedResourceField != null && CachedVideoFileSourceType != null && CachedVideoFileSourceType.IsInstanceOfType(source))
+            {
+                object? res = CachedResourceField.GetValue(source);
+                if (res != null)
+                {
+                    var innerProp = res.GetType().GetProperty("Source", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                    if (innerProp?.GetValue(res) is object unwrapped)
+                        return unwrapped;
+                }
+            }
+        }
+        catch
+        {
+        }
+        return source;
+    }
+
+    private static ID2D1Effect? PromoteFieldEffect(Type type, object instance, string fieldName)
     {
         try
         {
             var field = type.GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-            if (field == null) return;
-
-            var effect = field.GetValue(instance);
-            if (effect == null) return;
-
-            // Method 1: Try managed ClampOutput property
-            var clampProp = effect.GetType().GetProperty("ClampOutput", BindingFlags.Instance | BindingFlags.Public);
-            if (clampProp != null && clampProp.CanWrite)
+            if (field?.GetValue(instance) is ID2D1Effect effect)
             {
-                clampProp.SetValue(effect, false);
-                System.Diagnostics.Debug.WriteLine($"[HDRInjector][DrawClamp] {effectName} ClampOutput=false (property).");
-                return;
+                SetPrecision16Float(effect);
+                return effect;
             }
-
-            // Method 2: Use raw COM via ID2D1Properties.SetValue(int, PropertyType.Bool, void*, int)
-            if (effect is ID2D1Properties props)
-            {
-                int id = GetClampOutputPropertyId(effectName);
-                if (id >= 0)
-                {
-                    unsafe
-                    {
-                        int falseVal = 0;
-                        props.SetValue(id, PropertyType.Bool, &falseVal, sizeof(int));
-                    }
-                    System.Diagnostics.Debug.WriteLine($"[HDRInjector][DrawClamp] {effectName} ClampOutput=false (raw COM, index={id}).");
-                    return;
-                }
-            }
-
-            // ClampOutput が存在しないエフェクトは正常（スキップ）
         }
         catch
         {
-            // このエフェクトは ClampOutput をサポートしていない
         }
-    }
-
-    private static int GetClampOutputPropertyId(string effectName)
-    {
-        return effectName switch
-        {
-            // これらのエフェクトは ClampOutput を持たない場合がある
-            "AffineTransform2D" => 5,
-            "Crop" => 2,
-            "Transform3D" => 3,
-            "ColorMatrix" => 4,
-            _ => -1
-        };
+        return null;
     }
 }

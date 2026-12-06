@@ -32,6 +32,11 @@ public static class HdrPlayerDrawPatch
         public SrgbToLinearCustomEffect? SrgbToLinearEffect;
         public IGraphicsDevicesAndContext? Devices;
         public float LastSdrWhiteScale = float.NaN;
+        public float LastPreviewMode = float.NaN;
+        public float LastToneMapOp = float.NaN;
+        public float LastSourcePeakNits = float.NaN;
+        public float LastExposureEv = float.NaN;
+        public bool IsRegisteredPlayer;
         public int Width;
         public int Height;
 
@@ -48,6 +53,10 @@ public static class HdrPlayerDrawPatch
                 Width = 0;
                 Height = 0;
                 LastSdrWhiteScale = float.NaN;
+                LastPreviewMode = float.NaN;
+                LastToneMapOp = float.NaN;
+                LastSourcePeakNits = float.NaN;
+                LastExposureEv = float.NaN;
             }
 
             Devices = devices;
@@ -86,6 +95,10 @@ public static class HdrPlayerDrawPatch
             SrgbToLinearEffect = null;
             Devices = null;
             LastSdrWhiteScale = float.NaN;
+            LastPreviewMode = float.NaN;
+            LastToneMapOp = float.NaN;
+            LastSourcePeakNits = float.NaN;
+            LastExposureEv = float.NaN;
         }
     }
 
@@ -96,6 +109,11 @@ public static class HdrPlayerDrawPatch
     private static readonly Type? TimelineSourceType =
         AccessTools.TypeByName("YukkuriMovieMaker.Player.Video.TimelineSource, YukkuriMovieMaker");
 
+    private static readonly object PlayerRegistryLock = new();
+    private static readonly System.Collections.Generic.List<WeakReference<object>> ActivePlayers = new();
+
+    private static readonly FieldInfo? IsTimelineChangedField =
+        PlayerType?.GetField("isTimelineChanged", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? DevicesAndContextField =
         PlayerType?.GetField("devicesAndContext", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? RenderTargetField =
@@ -203,6 +221,50 @@ public static class HdrPlayerDrawPatch
         return null;
     }
 
+    public static void RequestRedrawAll()
+    {
+        if (IsTimelineChangedField == null)
+            return;
+
+        lock (PlayerRegistryLock)
+        {
+            for (int i = ActivePlayers.Count - 1; i >= 0; i--)
+            {
+                if (!ActivePlayers[i].TryGetTarget(out var player))
+                {
+                    ActivePlayers.RemoveAt(i);
+                    continue;
+                }
+                try
+                {
+                    IsTimelineChangedField.SetValue(player, true);
+                }
+                catch
+                {
+                    ActivePlayers.RemoveAt(i);
+                }
+            }
+        }
+    }
+
+    private static void RegisterPlayerIfNeeded(object player, HdrPlayerState state)
+    {
+        if (state.IsRegisteredPlayer)
+            return;
+        state.IsRegisteredPlayer = true;
+        lock (PlayerRegistryLock)
+        {
+            for (int i = ActivePlayers.Count - 1; i >= 0; i--)
+            {
+                if (!ActivePlayers[i].TryGetTarget(out var existing))
+                    ActivePlayers.RemoveAt(i);
+                else if (ReferenceEquals(existing, player))
+                    return;
+            }
+            ActivePlayers.Add(new WeakReference<object>(player));
+        }
+    }
+
     private static void DisposePostfix(object __instance)
     {
         try
@@ -210,7 +272,16 @@ public static class HdrPlayerDrawPatch
             if (States.TryGetValue(__instance, out var state))
             {
                 state.Dispose();
+                state.IsRegisteredPlayer = false;
                 System.Diagnostics.Debug.WriteLine("[HDRInjector][HdrPlayerDrawPatch] HdrPlayerState disposed with TimelineVideoPlayer.");
+            }
+            lock (PlayerRegistryLock)
+            {
+                for (int i = ActivePlayers.Count - 1; i >= 0; i--)
+                {
+                    if (!ActivePlayers[i].TryGetTarget(out var target) || ReferenceEquals(target, __instance))
+                        ActivePlayers.RemoveAt(i);
+                }
             }
         }
         catch (Exception ex)
@@ -240,6 +311,7 @@ public static class HdrPlayerDrawPatch
             if (timelineOutput == null || backBuffer == null) return true;
 
             var state = States.GetValue(__instance, _ => new HdrPlayerState());
+            RegisterPlayerIfNeeded(__instance, state);
             state.Ensure(devicesAndContext, timeline.VideoInfo.Width, timeline.VideoInfo.Height);
             if (state.HdrRenderTarget == null || state.SrgbToLinearEffect == null)
                 return true;
@@ -252,10 +324,8 @@ public static class HdrPlayerDrawPatch
             try
             {
                 var hwnd = TargetPtrField?.GetValue(__instance) is IntPtr ptr ? ptr : IntPtr.Zero;
-                System.Diagnostics.Debug.WriteLine($"[HDRInjector][SDRWhite] Query start hwnd=0x{hwnd.ToInt64():X}");
                 sdrWhiteScale = SdrWhiteLevelHelper.GetScaleForWindow(hwnd);
                 HdrPreviewManager.SetSdrWhiteScale(sdrWhiteScale);
-                System.Diagnostics.Debug.WriteLine($"[HDRInjector][SDRWhite] Scale applied={sdrWhiteScale:0.####}");
             }
             catch (Exception whiteEx)
             {
@@ -268,6 +338,33 @@ public static class HdrPlayerDrawPatch
             {
                 state.SrgbToLinearEffect.SdrWhiteScale = sdrWhiteScale;
                 state.LastSdrWhiteScale = sdrWhiteScale;
+            }
+
+            var settings = HdrInjectorSettings.Default;
+            float previewMode = (float)(int)settings.PreviewDisplayMode;
+            float toneMapOp = (float)(int)settings.SdrToneMapOperator;
+            float peakNits = (float)settings.SdrToneMapPeakNits;
+            float exposureEv = (float)settings.SdrToneMapExposureEv;
+
+            if (float.IsNaN(state.LastPreviewMode) || MathF.Abs(state.LastPreviewMode - previewMode) > 0.001f)
+            {
+                state.SrgbToLinearEffect.PreviewMode = previewMode;
+                state.LastPreviewMode = previewMode;
+            }
+            if (float.IsNaN(state.LastToneMapOp) || MathF.Abs(state.LastToneMapOp - toneMapOp) > 0.001f)
+            {
+                state.SrgbToLinearEffect.ToneMapOp = toneMapOp;
+                state.LastToneMapOp = toneMapOp;
+            }
+            if (float.IsNaN(state.LastSourcePeakNits) || MathF.Abs(state.LastSourcePeakNits - peakNits) > 0.01f)
+            {
+                state.SrgbToLinearEffect.SourcePeakNits = peakNits;
+                state.LastSourcePeakNits = peakNits;
+            }
+            if (float.IsNaN(state.LastExposureEv) || MathF.Abs(state.LastExposureEv - exposureEv) > 0.0001f)
+            {
+                state.SrgbToLinearEffect.ExposureEv = exposureEv;
+                state.LastExposureEv = exposureEv;
             }
 
             float previewDisplayZoom = PreviewDisplayZoomField != null ? (float)PreviewDisplayZoomField.GetValue(__instance)! : 1f;

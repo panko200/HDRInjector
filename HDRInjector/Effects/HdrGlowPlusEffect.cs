@@ -130,21 +130,17 @@ public class HdrGlowPlusEffectProcessor : IVideoEffectProcessor, IDisposable
         public PyramidLevel(ID2D1DeviceContext dc)
         {
             Downscaler = new Scale(dc);
-            // D2D1_SCALE_PROP_CLAMP_OUTPUT = 4
-            try { Downscaler.SetValue(4, 0.0f); } catch { }
             BlurX = new GaussianBlur(dc) { Optimization = GaussianBlurOptimization.Speed, BorderMode = BorderMode.Soft };
-            // D2D1_GAUSSIANBLUR_PROP_CLAMP_OUTPUT = 3
-            try { BlurX.SetValue(3, 0.0f); } catch { }
             BlurY = new GaussianBlur(dc) { Optimization = GaussianBlurOptimization.Speed, BorderMode = BorderMode.Soft };
-            // D2D1_GAUSSIANBLUR_PROP_CLAMP_OUTPUT = 3
-            try { BlurY.SetValue(3, 0.0f); } catch { }
             Cropper = new Crop(dc);
-            // D2D1_CROP_PROP_CLAMP_OUTPUT = 2
-            try { Cropper.SetValue(2, 0.0f); } catch { }
             Upscaler = new Scale(dc);
-            // D2D1_SCALE_PROP_CLAMP_OUTPUT = 4
-            try { Upscaler.SetValue(4, 0.0f); } catch { }
             Blender = new Blend(dc) { Mode = BlendMode.LinearDodge };
+            Patches.DrawingEffectClampPatch.SetPrecision16Float(Downscaler);
+            Patches.DrawingEffectClampPatch.SetPrecision16Float(BlurX);
+            Patches.DrawingEffectClampPatch.SetPrecision16Float(BlurY);
+            Patches.DrawingEffectClampPatch.SetPrecision16Float(Cropper);
+            Patches.DrawingEffectClampPatch.SetPrecision16Float(Upscaler);
+            Patches.DrawingEffectClampPatch.SetPrecision16Float(Blender);
         }
 
         public void Dispose()
@@ -201,16 +197,17 @@ public class HdrGlowPlusEffectProcessor : IVideoEffectProcessor, IDisposable
         float chromaB = (float)item.ChromaB.GetValue(frame, length, fps) / 100.0f;
         float rayLength = (float)item.RayLength.GetValue(frame, length, fps) / 100.0f;
 
-        thresholdEffect ??= new ColorMatrix(dc);
-        initialCrop ??= new Crop(dc);
-        finalSourceCrop ??= new Crop(dc);
-        finalGlowCrop ??= new Crop(dc);
-        // D2D1_CROP_PROP_CLAMP_OUTPUT = 2
-        try { initialCrop.SetValue(2, 0.0f); } catch { }
-        try { finalSourceCrop.SetValue(2, 0.0f); } catch { }
-        try { finalGlowCrop.SetValue(2, 0.0f); } catch { }
-        padFlood ??= new Flood(dc) { Color = new Vector4(0f, 0f, 0f, 0f) };
-        padComposite ??= new Composite(dc);
+        if (thresholdEffect == null)
+        {
+            thresholdEffect = new ColorMatrix(dc);
+            Patches.DrawingEffectClampPatch.SetPrecision16Float(thresholdEffect);
+            Patches.DrawingEffectClampPatch.SetColorMatrixClampOutputFalse(thresholdEffect);
+        }
+        if (initialCrop == null) { initialCrop = new Crop(dc); Patches.DrawingEffectClampPatch.SetPrecision16Float(initialCrop); }
+        if (finalSourceCrop == null) { finalSourceCrop = new Crop(dc); Patches.DrawingEffectClampPatch.SetPrecision16Float(finalSourceCrop); }
+        if (finalGlowCrop == null) { finalGlowCrop = new Crop(dc); Patches.DrawingEffectClampPatch.SetPrecision16Float(finalGlowCrop); }
+        if (padFlood == null) { padFlood = new Flood(dc) { Color = new Vector4(0f, 0f, 0f, 0f) }; Patches.DrawingEffectClampPatch.SetPrecision16Float(padFlood); }
+        if (padComposite == null) { padComposite = new Composite(dc); Patches.DrawingEffectClampPatch.SetPrecision16Float(padComposite); }
         glowCustomEffect ??= new HdrGlowCustomEffect(devices);
 
         var bounds = dc.GetImageLocalBounds(input);
@@ -237,8 +234,8 @@ public class HdrGlowPlusEffectProcessor : IVideoEffectProcessor, IDisposable
             padComposite.SetInput(0, floodOut, (RawBool)true);
         }
         padComposite.SetInput(1, input, (RawBool)true);
-        var paddedInput = padComposite.Output;
 
+        using var paddedInput = padComposite.Output;
         initialCrop.Rectangle = safeRect;
         initialCrop.SetInput(0, paddedInput, (RawBool)true);
 
@@ -254,51 +251,69 @@ public class HdrGlowPlusEffectProcessor : IVideoEffectProcessor, IDisposable
             thresholdEffect.SetInput(0, initCropOut, (RawBool)true);
         }
 
-        ID2D1Image processingImage = thresholdEffect.Output;
-        EnsurePyramidLevels(dc, steps);
-
-        for (int i = 0; i < steps; i++)
+        var intermediateOutputs = new List<ID2D1Image>();
+        try
         {
-            var level = pyramidLevels[i];
-            if (i > 0)
+            ID2D1Image processingImage = thresholdEffect.Output;
+            intermediateOutputs.Add(processingImage);
+            EnsurePyramidLevels(dc, steps);
+
+            for (int i = 0; i < steps; i++)
             {
-                level.Downscaler.SetValue((int)ScaleProperties.Scale, new Vector2(0.5f, 0.5f));
-                level.Downscaler.SetInput(0, processingImage, (RawBool)true);
-                processingImage = level.Downscaler.Output;
+                var level = pyramidLevels[i];
+                if (i > 0)
+                {
+                    level.Downscaler.SetValue((int)ScaleProperties.Scale, new Vector2(0.5f, 0.5f));
+                    level.Downscaler.SetInput(0, processingImage, (RawBool)true);
+                    processingImage = level.Downscaler.Output;
+                    intermediateOutputs.Add(processingImage);
+                }
+                level.BlurX.StandardDeviation = baseBlurSigma;
+                level.BlurX.SetInput(0, processingImage, (RawBool)true);
+                processingImage = level.BlurX.Output;
+                intermediateOutputs.Add(processingImage);
+
+                level.BlurY.StandardDeviation = baseBlurSigma;
+                level.BlurY.SetInput(0, processingImage, (RawBool)true);
+                processingImage = level.BlurY.Output;
+                intermediateOutputs.Add(processingImage);
+
+                float currentLevelScale = (float)Math.Pow(0.5, i);
+                var levelRect = new Vector4(safeRect.X * currentLevelScale, safeRect.Y * currentLevelScale, safeRect.Z * currentLevelScale, safeRect.W * currentLevelScale);
+                level.Cropper.Rectangle = levelRect;
+                level.Cropper.SetInput(0, processingImage, (RawBool)true);
+                processingImage = level.Cropper.Output;
+                intermediateOutputs.Add(processingImage);
             }
-            level.BlurX.StandardDeviation = baseBlurSigma;
-            level.BlurX.SetInput(0, processingImage, (RawBool)true);
-            processingImage = level.BlurX.Output;
 
-            level.BlurY.StandardDeviation = baseBlurSigma;
-            level.BlurY.SetInput(0, processingImage, (RawBool)true);
-            processingImage = level.BlurY.Output;
+            ID2D1Image accumulated = pyramidLevels[steps - 1].Cropper.Output;
+            intermediateOutputs.Add(accumulated);
+            for (int i = steps - 2; i >= 0; i--)
+            {
+                var level = pyramidLevels[i];
+                level.Upscaler.SetValue((int)ScaleProperties.Scale, new Vector2(2.0f, 2.0f));
+                level.Upscaler.SetInput(0, accumulated, (RawBool)true);
 
-            float currentLevelScale = (float)Math.Pow(0.5, i);
-            var levelRect = new Vector4(safeRect.X * currentLevelScale, safeRect.Y * currentLevelScale, safeRect.Z * currentLevelScale, safeRect.W * currentLevelScale);
-            level.Cropper.Rectangle = levelRect;
-            level.Cropper.SetInput(0, processingImage, (RawBool)true);
-            processingImage = level.Cropper.Output;
+                using (var upOut = level.Upscaler.Output)
+                using (var cropOut = level.Cropper.Output)
+                {
+                    level.Blender.SetInput(0, cropOut, (RawBool)true);
+                    level.Blender.SetInput(1, upOut, (RawBool)true);
+                }
+                accumulated = level.Blender.Output;
+                intermediateOutputs.Add(accumulated);
+            }
+
+            finalGlowCrop.Rectangle = safeRect;
+            finalGlowCrop.SetInput(0, accumulated, (RawBool)true);
         }
-
-        ID2D1Image accumulated = pyramidLevels[steps - 1].Cropper.Output;
-        for (int i = steps - 2; i >= 0; i--)
+        finally
         {
-            var level = pyramidLevels[i];
-            level.Upscaler.SetValue((int)ScaleProperties.Scale, new Vector2(2.0f, 2.0f));
-            level.Upscaler.SetInput(0, accumulated, (RawBool)true);
-
-            using (var upOut = level.Upscaler.Output)
-            using (var cropOut = level.Cropper.Output)
+            foreach (var img in intermediateOutputs)
             {
-                level.Blender.SetInput(0, cropOut, (RawBool)true);
-                level.Blender.SetInput(1, upOut, (RawBool)true);
+                try { img.Dispose(); } catch { }
             }
-            accumulated = level.Blender.Output;
         }
-
-        finalGlowCrop.Rectangle = safeRect;
-        finalGlowCrop.SetInput(0, accumulated, (RawBool)true);
 
         finalSourceCrop.Rectangle = safeRect;
         finalSourceCrop.SetInput(0, paddedInput, (RawBool)true);

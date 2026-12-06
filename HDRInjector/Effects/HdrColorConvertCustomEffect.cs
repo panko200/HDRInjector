@@ -30,7 +30,10 @@ internal class HdrColorConvertCustomEffect : D2D1CustomShaderEffectBase
     public float SdrNits { set => SetValue((int)Props.SdrNits, value); }
     public bool ConvertGamut { set => SetValue((int)Props.ConvertGamut, value ? 1.0f : 0.0f); }
 
-    public HdrColorConvertCustomEffect(IGraphicsDevicesAndContext devices) : base(Create<EffectImpl>(devices)) { }
+    public HdrColorConvertCustomEffect(IGraphicsDevicesAndContext devices) : base(Create<EffectImpl>(devices))
+    {
+        Patches.DrawingEffectClampPatch.SetPrecision16Float(this);
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ConstantBuffer

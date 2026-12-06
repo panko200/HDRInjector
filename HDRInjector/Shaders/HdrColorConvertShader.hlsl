@@ -1,6 +1,6 @@
 cbuffer Constants : register(b0)
 {
-    float mode;             // 0: PQ(ST2084)->Linear, 1: HLG->Linear, 2: Linear->PQ(ST2084), 3: Linear->HLG
+    float mode;             // 0: PQ->Linear, 1: HLG->Linear, 2: Linear->PQ, 3: Linear->HLG, 4: PQ->PipelineSrgb, 5: HLG->PipelineSrgb
     float targetNits;       // ディスプレイ輝度 (標準: 1000.0)
     float sdrNits;          // SDR 基準白輝度 (標準: 80.0 〜 100.0)
     float convertGamut;     // 1: BT.2020 <-> Rec.709 ガマット変換を行う
@@ -15,14 +15,16 @@ SamplerState InputSampler : register(s0)
     AddressV = CLAMP;
 };
 
-// SMPTE ST 2084 (PQ) 定数
 static const float m1 = 0.1593017578125;
 static const float m2 = 78.84375;
 static const float c1 = 0.8359375;
 static const float c2 = 18.8515625;
 static const float c3 = 18.6875;
 
-// PQ (ST 2084) -> リニア輝度 [0.0, 10000.0 nit] -> SDR 基準倍率
+static const float hlgA = 0.17883277;
+static const float hlgB = 0.28466892;
+static const float hlgC = 0.55991073;
+
 float3 PQToLinear(float3 pq, float sdrWhite)
 {
     float3 N = max(pq, 0.0);
@@ -33,7 +35,6 @@ float3 PQToLinear(float3 pq, float sdrWhite)
     return linearNits / max(1.0, sdrWhite);
 }
 
-// リニア輝度 -> PQ (ST 2084)
 float3 LinearToPQ(float3 linearCol, float sdrWhite)
 {
     float3 nits = max(linearCol, 0.0) * max(1.0, sdrWhite);
@@ -44,21 +45,35 @@ float3 LinearToPQ(float3 linearCol, float sdrWhite)
     return pow(num / den, m2);
 }
 
-// HLG (ARIB STD-B67) -> リニア輝度
 float3 HLGToLinear(float3 hlg, float sdrWhite)
 {
-    static const float a = 0.17883277;
-    static const float b = 0.28466892;
-    static const float c = 0.55991073;
-
     float3 e = saturate(hlg);
     float3 low = (e * e) / 3.0;
-    float3 high = (exp((e - c) / a) + b) / 12.0;
+    float3 high = (exp((e - hlgC) / hlgA) + hlgB) / 12.0;
     float3 linearCol = (e <= 0.5) ? low : high;
     return linearCol * (1000.0 / max(1.0, sdrWhite));
 }
 
-// BT.2020 -> Rec.709 ガマット変換行列
+float LinearToHlgChannel(float e)
+{
+    e = saturate(e);
+    if (e <= 0.0)
+        return 0.0;
+    if (e <= (1.0 / 12.0))
+        return sqrt(3.0 * e);
+    return saturate(hlgA * log(12.0 * e - hlgB) + hlgC);
+}
+
+float3 LinearToHLG(float3 linearCol, float sdrWhite)
+{
+    float3 e = max(linearCol, 0.0) * max(1.0, sdrWhite) / 1000.0;
+    return float3(
+        LinearToHlgChannel(e.r),
+        LinearToHlgChannel(e.g),
+        LinearToHlgChannel(e.b)
+    );
+}
+
 float3 BT2020ToRec709(float3 c)
 {
     float3x3 m = float3x3(
@@ -67,28 +82,6 @@ float3 BT2020ToRec709(float3 c)
         -0.0181508, -0.1005789,  1.1187297
     );
     return mul(m, c);
-}
-
-// Rec.709 -> BT.2020 ガマット変換行列
-
-// Linear RGB -> the exact inverse of the bridge shader's sRGB transfer.
-// Values above 1.0 are intentionally allowed for HDR; this is a mathematical
-// encoding used only so the later global sRGB->Linear pass recovers the value.
-float SrgbEncodeUnclamped(float x)
-{
-    x = max(x, 0.0);
-    return (x <= 0.0031308)
-        ? 12.92 * x
-        : 1.055 * pow(x, 1.0 / 2.4) - 0.055;
-}
-
-float3 LinearToPipelineSrgb(float3 c)
-{
-    return float3(
-        SrgbEncodeUnclamped(c.r),
-        SrgbEncodeUnclamped(c.g),
-        SrgbEncodeUnclamped(c.b)
-    );
 }
 
 float3 Rec709ToBT2020(float3 c)
@@ -101,6 +94,24 @@ float3 Rec709ToBT2020(float3 c)
     return mul(m, c);
 }
 
+float SrgbEncodeChannel(float x)
+{
+    float ax = abs(x);
+    float enc = (ax <= 0.0031308)
+        ? 12.92 * ax
+        : 1.055 * pow(ax, 1.0 / 2.4) - 0.055;
+    return (x < 0.0) ? -enc : enc;
+}
+
+float3 LinearToPipelineSrgb(float3 c)
+{
+    return float3(
+        SrgbEncodeChannel(c.r),
+        SrgbEncodeChannel(c.g),
+        SrgbEncodeChannel(c.b)
+    );
+}
+
 float4 main(
     float4 pos : SV_POSITION,
     float4 posScene : SCENE_POSITION,
@@ -108,58 +119,47 @@ float4 main(
 ) : SV_Target
 {
     float4 src = InputTexture.Sample(InputSampler, uv0.xy);
-    float3 rgb = src.rgb;
-    float a = src.a;
+    float a = saturate(src.a);
+    float3 rgb = (a > 0.000001) ? src.rgb / a : 0.0.xxx;
 
     if (mode < 0.5)
     {
-        // PQ (ST 2084) -> Linear Float (HDR 展開)
         rgb = PQToLinear(rgb, sdrNits);
         if (convertGamut > 0.5)
-        {
             rgb = BT2020ToRec709(rgb);
-        }
     }
     else if (mode < 1.5)
     {
-        // HLG -> Linear Float (HDR 展開)
         rgb = HLGToLinear(rgb, sdrNits);
         if (convertGamut > 0.5)
-        {
             rgb = BT2020ToRec709(rgb);
-        }
     }
     else if (mode < 2.5)
     {
-        // Linear Float -> PQ (ST 2084) エンコード用
         if (convertGamut > 0.5)
-        {
             rgb = Rec709ToBT2020(rgb);
-        }
         rgb = LinearToPQ(rgb, sdrNits);
+    }
+    else if (mode < 3.5)
+    {
+        if (convertGamut > 0.5)
+            rgb = Rec709ToBT2020(rgb);
+        rgb = LinearToHLG(rgb, sdrNits);
     }
     else if (mode < 4.5)
     {
-        // HDR10 PQ -> Linear -> Rec.709, then pre-encode for the YMM4
-        // global sRGB->Linear bridge. Because SdrNits is set to
-        // 80 * current SDR scale, the following global scale cancels out.
         rgb = PQToLinear(rgb, sdrNits);
         if (convertGamut > 0.5)
-        {
             rgb = BT2020ToRec709(rgb);
-        }
         rgb = LinearToPipelineSrgb(rgb);
     }
     else
     {
-        // HLG -> Linear -> Rec.709 -> pipeline-sRGB.
         rgb = HLGToLinear(rgb, sdrNits);
         if (convertGamut > 0.5)
-        {
             rgb = BT2020ToRec709(rgb);
-        }
         rgb = LinearToPipelineSrgb(rgb);
     }
 
-    return float4(rgb, a);
+    return float4(rgb * a, a);
 }

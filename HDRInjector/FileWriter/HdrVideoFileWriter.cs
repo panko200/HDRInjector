@@ -3,11 +3,12 @@ using System.ComponentModel;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Threading;
 using System.Threading.Tasks;
+using HDRInjector.FileSource;
+using HDRInjector.Models;
+using HDRInjector.Settings;
 using Vortice.Direct2D1;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -113,44 +114,16 @@ public sealed class HdrVideoFileWriter : IVideoFileWriter3, IVideoFileWriter2, I
         this.videoInfo = videoInfo;
         this.settings = settings;
 
-        // Keep the encoded video as a raw Annex-B HEVC elementary stream until we
-        // inject the HDR10 static SEI messages. This avoids asking the bundled FFmpeg
-        // build to support HDR10 SEI options that it does not expose.
-        videoTempPath = outputPath + ".hdrvideo.hevc";
+        bool isAv1 = settings.VideoCodec == HdrVideoCodec.Av1;
+        videoTempPath = isAv1
+            ? outputPath + ".hdrvideo.av1.mp4.tmp"
+            : outputPath + ".hdrvideo.hevc";
         audioTempPath = outputPath + ".hdraudio.mp4.tmp";
 
         StartProcesses();
     }
 
-    private static string FindFfmpeg()
-    {
-        // Prefer the same FFmpeg resource locator used by YMM4's own FFmpeg plugin.
-        try
-        {
-            var assembly = Assembly.Load("YukkuriMovieMaker.Plugin.FileSource.FFmpeg");
-            var locator = assembly.GetType("YukkuriMovieMaker.Plugin.FileSource.FFmpeg.FFmpegResourceLocator", throwOnError: false);
-            var method = locator?.GetMethod("GetFFmpegExePath", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-            if (method != null && method.GetParameters().Length == 0 && method.Invoke(null, null) is string path && File.Exists(path))
-                return path;
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[HDRInjector][HDRWriter] FFmpegResourceLocator lookup failed: {ex.Message}");
-        }
-
-        string[] candidates =
-        {
-            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ffmpeg.exe"),
-            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ffmpeg", "ffmpeg.exe"),
-            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "tools", "ffmpeg.exe"),
-        };
-
-        foreach (var candidate in candidates)
-            if (File.Exists(candidate))
-                return candidate;
-
-        return "ffmpeg";
-    }
+    private static string FindFfmpeg() => FfmpegLocator.FindFfmpeg();
 
     private void StartProcesses()
     {
@@ -159,33 +132,44 @@ public sealed class HdrVideoFileWriter : IVideoFileWriter3, IVideoFileWriter2, I
 
         string size = $"{videoInfo.Width}x{videoInfo.Height}";
         string fps = Math.Max(1, videoInfo.FPS).ToString();
+        bool isHlg = settings.TransferFunction == HdrOutputTransfer.Hlg;
+        bool isAv1 = settings.VideoCodec == HdrVideoCodec.Av1;
+        string trcName = isHlg ? "arib-std-b67" : "smpte2084";
 
-        // Video process: receive planar 10-bit YUV and encode HEVC Main10.
-        // Prefer NVIDIA NVENC when available, otherwise use AMD AMF. This keeps HDR
-        // output working on both NVIDIA and AMD systems while continuing to use the
-        // same bundled YMM4 FFmpeg executable.
-        var encoder = SelectHevcEncoder(ffmpeg, settings.Qp, videoInfo.Width, videoInfo.Height, videoInfo.FPS, out var encoderArgs);
+        string encoder;
+        string encoderArgs;
+        string encoderInputPixFmt;
+        if (isAv1)
+        {
+            encoder = SelectAv1Encoder(ffmpeg, settings.NvencPreset, settings.Qp, videoInfo.Width, videoInfo.Height, videoInfo.FPS, out encoderArgs);
+            encoderInputPixFmt = string.Equals(encoder, "libsvtav1", StringComparison.OrdinalIgnoreCase)
+                ? "yuv420p10le"
+                : "p010le";
+        }
+        else
+        {
+            encoder = SelectHevcEncoder(ffmpeg, settings.NvencPreset, settings.Qp, videoInfo.Width, videoInfo.Height, videoInfo.FPS, out encoderArgs);
+            encoderInputPixFmt = string.Equals(encoder, "libx265", StringComparison.OrdinalIgnoreCase)
+                ? "yuv420p10le"
+                : "p010le";
+        }
+
         selectedVideoEncoder = encoder;
+        string containerArgs = isAv1 ? $"-an -f mp4 \"{videoTempPath}\"" : $"-an -f hevc \"{videoTempPath}\"";
         string videoArgs =
             $"-y -f rawvideo -pix_fmt yuv420p10le -s {size} -r {fps} -i - " +
             encoderArgs +
-            " -pix_fmt p010le " +
-            "-color_range tv -colorspace bt2020nc -color_primaries bt2020 -color_trc smpte2084 " +
-            // Do not run hevc_metadata inline. Some hardware encoders (notably AMF)
-            // do not expose VPS/SPS extradata to the bitstream filter until after the
-            // first encoded access unit, so the inline filter can fail before frame 0.
-            // We apply the same VUI rewrite as a separate post-encode pass below.
-            $"-an -f hevc \"{videoTempPath}\"";
+            $" -pix_fmt {encoderInputPixFmt} " +
+            $"-color_range tv -colorspace bt2020nc -color_primaries bt2020 -color_trc {trcName} " +
+            containerArgs;
 
-        Debug.WriteLine($"[HDRInjector][HDRWriter] HEVC encoder selected: {encoder}");
-        Debug.WriteLine($"[HDRInjector][HDRWriter] Video args: {videoArgs}");
-        Debug.WriteLine("[HDRInjector][HDRWriter] Raw HEVC output enabled: VUI signaling + post-encode HDR10 SEI injection");
+        Debug.WriteLine($"[HDRInjector][HDRWriter] Encoder selected: {encoder} (codec={settings.VideoCodec}), preset={settings.NvencPreset}, transfer={trcName}");
         videoProcess = StartProcess(ffmpeg, videoArgs, line => videoError += line + Environment.NewLine, out videoStream);
 
-        // Audio process mirrors the YMM4 standard FFmpeg writer: f32le stereo -> AAC.
+        int audioBitrate = Math.Clamp(settings.AudioBitrateKbps, 32, 576);
         string audioArgs =
             $"-y -f f32le -ar {Math.Max(1, videoInfo.Hz)} -ac 2 -i - " +
-            "-vn -c:a aac -b:a 192k -f mp4 " +
+            $"-vn -c:a aac -b:a {audioBitrate}k -f mp4 " +
             $"\"{audioTempPath}\"";
 
         audioProcess = StartProcess(ffmpeg, audioArgs, line => audioError += line + Environment.NewLine, out audioStream);
@@ -193,27 +177,41 @@ public sealed class HdrVideoFileWriter : IVideoFileWriter3, IVideoFileWriter2, I
         started = videoProcess != null && audioProcess != null && videoStream != null && audioStream != null;
         if (!started)
             throw new InvalidOperationException("HDR動画出力用のFFmpegプロセスを起動できませんでした。");
-
-        Debug.WriteLine("[HDRInjector][HDRWriter] HDR10 writer started: yuv420p10le input -> HEVC Main10 raw stream + BT.2020/PQ");
-        Debug.WriteLine("[HDRInjector][HDRWriter] HEVC VUI: range=limited, primaries=9(bt2020), transfer=16(smpte2084), matrix=9(bt2020nc)");
     }
 
-
-    private static string SelectHevcEncoder(string ffmpeg, int qp, int width, int height, int fps, out string encoderArgs)
+    private static string SelectHevcEncoder(string ffmpeg, string nvencPreset, int qp, int width, int height, int fps, out string encoderArgs)
     {
         lock (LastEncoderProbeFailures)
             LastEncoderProbeFailures.Clear();
 
+        string safePreset = string.IsNullOrWhiteSpace(nvencPreset) ? "p5" : nvencPreset;
+        string amfQuality = safePreset switch
+        {
+            "p1" or "p2" or "p3" => "speed",
+            "p6" or "p7" => "quality",
+            _ => "balanced",
+        };
+        string x265Preset = safePreset switch
+        {
+            "p1" => "ultrafast",
+            "p2" => "veryfast",
+            "p3" => "faster",
+            "p4" => "fast",
+            "p5" => "medium",
+            "p6" => "slow",
+            "p7" => "slower",
+            _ => "medium",
+        };
+
         string available = GetAvailableHevcEncoders(ffmpeg);
         Debug.WriteLine($"[HDRInjector][HDRWriter] Available HEVC encoders: {available}");
-        Debug.WriteLine($"[HDRInjector][HDRWriter] Encoder probe source: {width}x{height}@{fps}fps, QP={qp}");
 
         var candidates = new[]
         {
-            (name: "hevc_nvenc", args: $"-c:v hevc_nvenc -profile:v main10 -preset p5 -rc constqp -qp {qp}"),
-            (name: "hevc_amf", args: $"-c:v hevc_amf -profile:v main10 -quality balanced -rc cqp -qp_i {qp} -qp_p {qp}"),
-            // Software fallback when available.
-            (name: "libx265", args: $"-c:v libx265 -preset medium -qp {qp}")
+            (name: "hevc_nvenc", pixFmt: "p010le", args: $"-c:v hevc_nvenc -profile:v main10 -preset {safePreset} -rc constqp -qp {qp}"),
+            (name: "hevc_amf", pixFmt: "p010le", args: $"-c:v hevc_amf -profile:v main10 -quality {amfQuality} -rc cqp -qp_i {qp} -qp_p {qp}"),
+            (name: "hevc_qsv", pixFmt: "p010le", args: $"-c:v hevc_qsv -profile:v main10 -global_quality {qp}"),
+            (name: "libx265", pixFmt: "yuv420p10le", args: $"-c:v libx265 -preset {x265Preset} -qp {qp}")
         };
 
         foreach (var candidate in candidates)
@@ -221,7 +219,7 @@ public sealed class HdrVideoFileWriter : IVideoFileWriter3, IVideoFileWriter2, I
             if (!EncoderListed(available, candidate.name))
                 continue;
 
-            if (ProbeHevcEncoder(ffmpeg, candidate.name, candidate.args, width, height, fps))
+            if (ProbeHevcEncoder(ffmpeg, candidate.name, candidate.pixFmt, candidate.args, width, height, fps))
             {
                 encoderArgs = candidate.args;
                 return candidate.name;
@@ -239,7 +237,92 @@ public sealed class HdrVideoFileWriter : IVideoFileWriter3, IVideoFileWriter2, I
             "HDR動画出力に使用できるHEVCエンコーダーが見つかりませんでした。\n" +
             $"YMM4付属FFmpegのHEVCエンコーダー: {available}\n" +
             $"エンコーダープローブ結果: {probeDetails}\n" +
-            "NVIDIA: NVENC / AMD: AMF / ソフトウェア: libx265 のいずれかが必要です。");
+            "NVIDIA: NVENC / AMD: AMF / Intel: QSV / ソフトウェア: libx265 のいずれかが必要です。");
+    }
+
+    private static string SelectAv1Encoder(string ffmpeg, string nvencPreset, int qp, int width, int height, int fps, out string encoderArgs)
+    {
+        lock (LastEncoderProbeFailures)
+            LastEncoderProbeFailures.Clear();
+
+        string safePreset = string.IsNullOrWhiteSpace(nvencPreset) ? "p5" : nvencPreset;
+        string amfQuality = safePreset switch
+        {
+            "p1" or "p2" or "p3" => "speed",
+            "p6" or "p7" => "quality",
+            _ => "balanced",
+        };
+        int svtPreset = safePreset switch
+        {
+            "p1" => 10,
+            "p2" => 9,
+            "p3" => 8,
+            "p4" => 7,
+            "p5" => 6,
+            "p6" => 5,
+            "p7" => 4,
+            _ => 6,
+        };
+        int svtCrf = Math.Clamp(qp + 4, 14, 48);
+
+        string available = GetAvailableEncodersOutput(ffmpeg);
+        var candidates = new[]
+        {
+            (name: "av1_nvenc", pixFmt: "p010le", args: $"-c:v av1_nvenc -preset {safePreset} -rc constqp -qp {qp}"),
+            (name: "av1_amf", pixFmt: "p010le", args: $"-c:v av1_amf -quality {amfQuality} -rc cqp -qp_i {qp} -qp_p {qp}"),
+            (name: "av1_qsv", pixFmt: "p010le", args: $"-c:v av1_qsv -global_quality {qp}"),
+            (name: "libsvtav1", pixFmt: "yuv420p10le", args: $"-c:v libsvtav1 -preset {svtPreset} -crf {svtCrf}")
+        };
+
+        foreach (var candidate in candidates)
+        {
+            if (!EncoderListed(available, candidate.name))
+                continue;
+
+            if (ProbeHevcEncoder(ffmpeg, candidate.name, candidate.pixFmt, candidate.args, width, height, fps))
+            {
+                encoderArgs = candidate.args;
+                return candidate.name;
+            }
+        }
+
+        encoderArgs = string.Empty;
+        string probeDetails;
+        lock (LastEncoderProbeFailures)
+            probeDetails = LastEncoderProbeFailures.Count == 0
+                ? "(probe details unavailable)"
+                : string.Join(" | ", LastEncoderProbeFailures);
+
+        throw new InvalidOperationException(
+            "HDR動画出力に使用できるAV1エンコーダーが見つかりませんでした。\n" +
+            $"エンコーダープローブ結果: {probeDetails}\n" +
+            "NVIDIA: av1_nvenc / AMD: av1_amf / Intel: av1_qsv / ソフトウェア: libsvtav1 のいずれかが必要です。");
+    }
+
+    private static string GetAvailableEncodersOutput(string ffmpeg)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = ffmpeg,
+                Arguments = "-hide_banner -encoders",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            using var process = Process.Start(psi);
+            if (process == null)
+                return string.Empty;
+            string output = process.StandardOutput.ReadToEnd() + Environment.NewLine + process.StandardError.ReadToEnd();
+            process.WaitForExit(5000);
+            return output;
+        }
+        catch
+        {
+            return string.Empty;
+        }
     }
 
     private static string GetAvailableHevcEncoders(string ffmpeg)
@@ -300,83 +383,18 @@ public sealed class HdrVideoFileWriter : IVideoFileWriter3, IVideoFileWriter2, I
         return available.Contains(encoder, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool ProbeHevcEncoder(string ffmpeg, string encoder, string encoderArgs, int width, int height, int fps)
+    private static bool ProbeHevcEncoder(string ffmpeg, string encoder, string pixFmt, string encoderArgs, int width, int height, int fps)
     {
-        if (string.Equals(encoder, "hevc_amf", StringComparison.OrdinalIgnoreCase))
+        var result = RunEncoderProbe(ffmpeg, encoder, pixFmt, encoderArgs, width, height, fps);
+        if (!result.ok)
         {
-            // One build, multiple AMF probes. The important point is to use the actual
-            // YMM4 output dimensions instead of a tiny 64x64 synthetic frame: AMF may
-            // reject out-of-range dimensions even though the real 4K target is valid.
-            var qp = ExtractQp(encoderArgs);
-            var probes = new[]
-            {
-                (label: "AMF-P010-Main10-minimal", args: $"-c:v hevc_amf -profile:v main10"),
-                (label: "AMF-P010-Main10-quality", args: $"-c:v hevc_amf -profile:v main10 -quality balanced"),
-                (label: "AMF-P010-Main10-CQP", args: $"-c:v hevc_amf -profile:v main10 -quality balanced -rc cqp -qp_i {qp} -qp_p {qp}"),
-                (label: "AMF-P010-Main10-CQP-HDR", args: $"-c:v hevc_amf -profile:v main10 -quality balanced -rc cqp -qp_i {qp} -qp_p {qp} -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc")
-            };
-
-            bool anySuccess = false;
             lock (LastEncoderProbeFailures)
-                LastEncoderProbeFailures.Add($"AMF probe target: {width}x{height}@{fps}fps, input=p010le");
-
-            foreach (var probe in probes)
-            {
-                var result = RunEncoderProbe(ffmpeg, probe.label, probe.args, width, height, fps);
-                if (result.ok)
-                {
-                    anySuccess = true;
-                    Debug.WriteLine($"[HDRInjector][HDRWriter][AMF] {probe.label}: SUCCESS");
-                    // Return the real production args that include QP; if the minimal or
-                    // quality-only probe was the first successful one, keep probing so the
-                    // full CQP/HDR condition can still be reported in one build.
-                }
-                else
-                {
-                    Debug.WriteLine($"[HDRInjector][HDRWriter][AMF] {probe.label}: FAIL {result.detail}");
-                    lock (LastEncoderProbeFailures)
-                        LastEncoderProbeFailures.Add($"{probe.label}: {result.detail}");
-                }
-            }
-
-            // The production configuration is the CQP variant if it succeeds.
-            var productionProbe = RunEncoderProbe(
-                ffmpeg,
-                "AMF-PRODUCTION-RECHECK",
-                $"-c:v hevc_amf -profile:v main10 -quality balanced -rc cqp -qp_i {qp} -qp_p {qp}",
-                width,
-                height,
-                fps);
-
-            if (productionProbe.ok)
-            {
-                Debug.WriteLine("[HDRInjector][HDRWriter][AMF] AMF-PRODUCTION-RECHECK: SUCCESS");
-                return true;
-            }
-
-            lock (LastEncoderProbeFailures)
-                LastEncoderProbeFailures.Add($"AMF-PRODUCTION-RECHECK: {productionProbe.detail}");
-
-            // Return failure here so the caller can continue to other available encoders.
-            // The detailed probe log above is retained for the final exception.
-            return false;
+                LastEncoderProbeFailures.Add($"{encoder}: {result.detail}");
         }
-
-        return RunEncoderProbe(ffmpeg, encoder, encoderArgs, width, height, fps).ok;
+        return result.ok;
     }
 
-    private static int ExtractQp(string args)
-    {
-        var parts = args.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        for (int i = 0; i < parts.Length - 1; i++)
-        {
-            if (parts[i] == "-qp_i" && int.TryParse(parts[i + 1], out var qp))
-                return qp;
-        }
-        return 20;
-    }
-
-    private static (bool ok, string detail) RunEncoderProbe(string ffmpeg, string label, string encoderArgs, int width, int height, int fps)
+    private static (bool ok, string detail) RunEncoderProbe(string ffmpeg, string label, string pixFmt, string encoderArgs, int width, int height, int fps)
     {
         try
         {
@@ -384,8 +402,8 @@ public sealed class HdrVideoFileWriter : IVideoFileWriter3, IVideoFileWriter2, I
             {
                 FileName = ffmpeg,
                 Arguments = $"-hide_banner -loglevel error -f lavfi -i " +
-                            $"nullsrc=s={Math.Max(2, width)}x{Math.Max(2, height)}:r={Math.Max(1, fps)},format=p010le " +
-                            $"-frames:v 1 -pix_fmt p010le {encoderArgs} -f null -",
+                            $"nullsrc=s={Math.Max(2, width)}x{Math.Max(2, height)}:r={Math.Max(1, fps)},format={pixFmt} " +
+                            $"-frames:v 1 -pix_fmt {pixFmt} {encoderArgs} -f null -",
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardError = true,
@@ -400,7 +418,7 @@ public sealed class HdrVideoFileWriter : IVideoFileWriter3, IVideoFileWriter2, I
             process.WaitForExit(10000);
             bool ok = process.HasExited && process.ExitCode == 0;
             string detail = string.IsNullOrWhiteSpace(stderr) ? $"exit={(process.HasExited ? process.ExitCode.ToString() : "timeout")}" : stderr.Trim();
-            Debug.WriteLine($"[HDRInjector][HDRWriter][Probe] {label}: ok={ok}, exit={(process.HasExited ? process.ExitCode.ToString() : "timeout")}, detail={detail}");
+            Debug.WriteLine($"[HDRInjector][HDRWriter][Probe] {label}: ok={ok}, detail={detail}");
             return (ok, detail);
         }
         catch (Exception ex)
@@ -573,7 +591,8 @@ public sealed class HdrVideoFileWriter : IVideoFileWriter3, IVideoFileWriter2, I
     {
         gpuConverter ??= new HdrExportGpuConverter(source.Device);
         var sw = Stopwatch.StartNew();
-        gpuConverter.Convert(source, HdrPreviewManager.CurrentSdrWhiteScale);
+        int transferMode = settings.TransferFunction == HdrOutputTransfer.Hlg ? 1 : 0;
+        gpuConverter.Convert(source, HdrPreviewManager.GetActiveSdrWhiteScale(), transferMode);
         sw.Stop();
         long gpuDispatchTicks = sw.ElapsedTicks;
 
@@ -730,7 +749,7 @@ public sealed class HdrVideoFileWriter : IVideoFileWriter3, IVideoFileWriter2, I
         try
         {
             var gpuBreakdown = ConvertFrameToYuv420P10Gpu(source, desc.Width, desc.Height);
-            var gpuPerf = gpuConverter.LastPerf;
+            var gpuPerf = gpuConverter!.LastPerf;
             double ms = 1000.0 / Stopwatch.Frequency;
             Debug.WriteLine(
                 $"[HDRInjector][HDRPerf][GPU] frame conversion completed: " +
@@ -850,31 +869,44 @@ public sealed class HdrVideoFileWriter : IVideoFileWriter3, IVideoFileWriter2, I
                     r = g = b = 0.0f;
                 }
 
-                r = SrgbToLinearExport(r);
-                g = SrgbToLinearExport(g);
-                b = SrgbToLinearExport(b);
+                r = HdrColorMath.ExtendedSrgbDecode(r);
+                g = HdrColorMath.ExtendedSrgbDecode(g);
+                b = HdrColorMath.ExtendedSrgbDecode(b);
 
-                // Current preview SDR reference white is stored globally by the existing
-                // preview manager. Read it without a hard dependency on a gettable property
-                // in the shader effect itself.
-                float scale = HdrPreviewManager.CurrentSdrWhiteScale;
+                float scale = HdrPreviewManager.GetActiveSdrWhiteScale();
                 r *= scale;
                 g *= scale;
                 b *= scale;
 
-                // Linear scRGB is nominally 80 nits at 1.0.
-                r = Math.Max(0.0f, r) * ScRgbReferenceWhiteNits;
-                g = Math.Max(0.0f, g) * ScRgbReferenceWhiteNits;
-                b = Math.Max(0.0f, b) * ScRgbReferenceWhiteNits;
+                r *= ScRgbReferenceWhiteNits;
+                g *= ScRgbReferenceWhiteNits;
+                b *= ScRgbReferenceWhiteNits;
 
-                // Rec.709 -> BT.2020 gamut conversion, still linear.
                 float r2020 = Rec709ToBt2020[0, 0] * r + Rec709ToBt2020[0, 1] * g + Rec709ToBt2020[0, 2] * b;
                 float g2020 = Rec709ToBt2020[1, 0] * r + Rec709ToBt2020[1, 1] * g + Rec709ToBt2020[1, 2] * b;
                 float b2020 = Rec709ToBt2020[2, 0] * r + Rec709ToBt2020[2, 1] * g + Rec709ToBt2020[2, 2] * b;
 
-                r2020 = PqEncode(r2020);
-                g2020 = PqEncode(g2020);
-                b2020 = PqEncode(b2020);
+                r2020 = MathF.Max(0.0f, r2020);
+                g2020 = MathF.Max(0.0f, g2020);
+                b2020 = MathF.Max(0.0f, b2020);
+
+                float lumNits = HdrColorMath.Bt2020Luminance(r2020, g2020, b2020);
+                frameLuminanceSum += lumNits;
+                if (lumNits > frameMaxLuminanceNits)
+                    frameMaxLuminanceNits = lumNits;
+
+                if (settings.TransferFunction == HdrOutputTransfer.Hlg)
+                {
+                    r2020 = HdrColorMath.NitsToHlg(r2020);
+                    g2020 = HdrColorMath.NitsToHlg(g2020);
+                    b2020 = HdrColorMath.NitsToHlg(b2020);
+                }
+                else
+                {
+                    r2020 = PqEncode(r2020);
+                    g2020 = PqEncode(g2020);
+                    b2020 = PqEncode(b2020);
+                }
 
                 // BT.2020 non-constant-luminance Y'CbCr.
                 float yPrime = 0.2627f * r2020 + 0.6780f * g2020 + 0.0593f * b2020;
@@ -955,130 +987,140 @@ public sealed class HdrVideoFileWriter : IVideoFileWriter3, IVideoFileWriter2, I
         disposed = true;
         HDRInjector.Patches.HdrExportRenderTargetPatch.EndExport();
 
-        try { videoStream?.Flush(); } catch { }
-        try { audioStream?.Flush(); } catch { }
-        try { videoStream?.Dispose(); } catch { }
-        try { audioStream?.Dispose(); } catch { }
-        videoStream = null;
-        audioStream = null;
-
-        try { videoProcess?.WaitForExit(15_000); } catch { }
-        try { audioProcess?.WaitForExit(15_000); } catch { }
-
-        // IMPORTANT: The real encoder process can fail after the startup probe succeeds.
-        // Check its exit code and stderr BEFORE attempting HDR10 SEI injection, otherwise
-        // an empty/broken HEVC temp file produces a misleading "HEVC stream is empty" error.
-        if (videoProcess == null)
-            throw new InvalidOperationException("HDR動画のHEVCエンコーダープロセスが開始されていません。");
-
-        if (!videoProcess.HasExited)
-        {
-            throw new InvalidOperationException(
-                "HDR動画のHEVCエンコーダーが終了しませんでした（15秒タイムアウト）。" +
-                Environment.NewLine + videoError);
-        }
-
-        if (videoProcess.ExitCode != 0)
-        {
-            throw new InvalidOperationException(
-                $"HDR動画のHEVCエンコードに失敗しました。exitCode={videoProcess.ExitCode}" +
-                Environment.NewLine + videoError);
-        }
-
-        if (!File.Exists(videoTempPath))
-        {
-            throw new InvalidOperationException(
-                "HDR動画のHEVC一時ファイルが生成されませんでした。" +
-                Environment.NewLine + videoError);
-        }
-
-        var videoTempLength = new FileInfo(videoTempPath).Length;
-        if (videoTempLength <= 0)
-        {
-            throw new InvalidOperationException(
-                $"HDR動画のHEVC一時ファイルが空です。size={videoTempLength} bytes" +
-                Environment.NewLine + videoError);
-        }
-
-        if (audioProcess != null && audioProcess.HasExited && audioProcess.ExitCode != 0)
-        {
-            throw new InvalidOperationException(
-                $"HDR動画の音声エンコードに失敗しました。exitCode={audioProcess.ExitCode}" +
-                Environment.NewLine + audioError);
-        }
+        string vuiVideoTempPath = videoTempPath + ".vui.hevc";
+        string metadataVideoTempPath = videoTempPath + ".hdr10.hevc";
 
         try
         {
+            try { videoStream?.Flush(); } catch { }
+            try { audioStream?.Flush(); } catch { }
+            try { videoStream?.Dispose(); } catch { }
+            try { audioStream?.Dispose(); } catch { }
+            videoStream = null;
+            audioStream = null;
+
+            if (videoProcess != null && !videoProcess.WaitForExit(30_000))
+            {
+                try { videoProcess.Kill(entireProcessTree: true); } catch { }
+            }
+            if (audioProcess != null && !audioProcess.WaitForExit(30_000))
+            {
+                try { audioProcess.Kill(entireProcessTree: true); } catch { }
+            }
+
+            if (videoProcess == null)
+                throw new InvalidOperationException("HDR動画のHEVCエンコーダープロセスが開始されていません。");
+
+            if (!videoProcess.HasExited)
+            {
+                throw new InvalidOperationException(
+                    "HDR動画のHEVCエンコーダーが終了しませんでした（30秒タイムアウト）。" +
+                    Environment.NewLine + videoError);
+            }
+
+            if (videoProcess.ExitCode != 0)
+            {
+                throw new InvalidOperationException(
+                    $"HDR動画のHEVCエンコードに失敗しました。exitCode={videoProcess.ExitCode}" +
+                    Environment.NewLine + videoError);
+            }
+
+            if (!File.Exists(videoTempPath))
+            {
+                throw new InvalidOperationException(
+                    "HDR動画のHEVC一時ファイルが生成されませんでした。" +
+                    Environment.NewLine + videoError);
+            }
+
+            var videoTempLength = new FileInfo(videoTempPath).Length;
+            if (videoTempLength <= 0)
+            {
+                throw new InvalidOperationException(
+                    $"HDR動画のHEVC一時ファイルが空です。size={videoTempLength} bytes" +
+                    Environment.NewLine + videoError);
+            }
+
+            if (audioProcess != null && audioProcess.HasExited && audioProcess.ExitCode != 0)
+            {
+                throw new InvalidOperationException(
+                    $"HDR動画の音声エンコードに失敗しました。exitCode={audioProcess.ExitCode}" +
+                    Environment.NewLine + audioError);
+            }
+
             string ffmpeg = FindFfmpeg();
+            bool isHlg = settings.TransferFunction == HdrOutputTransfer.Hlg;
+            bool isAv1 = settings.VideoCodec == HdrVideoCodec.Av1;
+            int transferCode = isHlg ? 18 : 16;
 
-            // Apply HEVC VUI color metadata AFTER encoding. This is intentionally a
-            // separate pass: AMF may not provide VPS/SPS extradata early enough for
-            // hevc_metadata to initialize when it is placed inline on the encoder.
-            string vuiVideoTempPath = videoTempPath + ".vui.hevc";
-            string vuiError = "[HDRInjector][HDRWriter] HEVC VUI post-process error: ";
-            string vuiArgs =
-                $"-y -hide_banner -f hevc -i \"{videoTempPath}\" -c:v copy " +
-                "-bsf:v hevc_metadata=video_full_range_flag=0:colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9 " +
-                $"-f hevc \"{vuiVideoTempPath}\"";
-            Debug.WriteLine($"[HDRInjector][HDRWriter] Post-encode HEVC VUI pass: encoder={selectedVideoEncoder}");
-            using (var vuiProcess = StartProcessWithoutInput(ffmpeg, vuiArgs, line => vuiError += line + Environment.NewLine))
+            if (isAv1)
             {
-                if (vuiProcess == null)
-                    throw new InvalidOperationException("HEVC VUI後処理用FFmpegを起動できませんでした。" + Environment.NewLine + vuiError);
-                vuiProcess.WaitForExit();
-                if (vuiProcess.ExitCode != 0)
-                    throw new InvalidOperationException($"HEVC VUI後処理に失敗しました。exitCode={vuiProcess.ExitCode}" + Environment.NewLine + vuiError);
+                string bsfArgs = $"-bsf:v av1_metadata=color_primaries=9:transfer_characteristics={transferCode}:matrix_coefficients=9:color_range=tv";
+                string av1MuxArgs =
+                    $"-y -i \"{videoTempPath}\" -i \"{audioTempPath}\" " +
+                    $"-map 0:v:0 -map 1:a:0 -c:v copy {bsfArgs} -c:a copy -movflags +faststart " +
+                    $"\"{outputPath}\"";
+                muxProcess = StartProcessWithoutInput(ffmpeg, av1MuxArgs, line => muxError += line + Environment.NewLine);
+                muxProcess?.WaitForExit();
+
+                if (muxProcess != null && muxProcess.ExitCode != 0)
+                    throw new InvalidOperationException("AV1 HDR動画の音声・映像muxに失敗しました。" + Environment.NewLine + muxError);
+            }
+            else
+            {
+                string vuiError = "[HDRInjector][HDRWriter] HEVC VUI post-process error: ";
+                string vuiArgs =
+                    $"-y -hide_banner -f hevc -i \"{videoTempPath}\" -c:v copy " +
+                    $"-bsf:v hevc_metadata=video_full_range_flag=0:colour_primaries=9:transfer_characteristics={transferCode}:matrix_coefficients=9 " +
+                    $"-f hevc \"{vuiVideoTempPath}\"";
+                using (var vuiProcess = StartProcessWithoutInput(ffmpeg, vuiArgs, line => vuiError += line + Environment.NewLine))
+                {
+                    if (vuiProcess == null)
+                        throw new InvalidOperationException("HEVC VUI後処理用FFmpegを起動できませんでした。" + Environment.NewLine + vuiError);
+                    vuiProcess.WaitForExit();
+                    if (vuiProcess.ExitCode != 0)
+                        throw new InvalidOperationException($"HEVC VUI後処理に失敗しました。exitCode={vuiProcess.ExitCode}" + Environment.NewLine + vuiError);
+                }
+
+                if (!File.Exists(vuiVideoTempPath) || new FileInfo(vuiVideoTempPath).Length <= 0)
+                    throw new InvalidOperationException("HEVC VUI後処理で有効な一時ファイルが生成されませんでした。" + Environment.NewLine + vuiError);
+
+                string finalVideoTempPath;
+                if (!isHlg)
+                {
+                    Hdr10SeiInjector.Inject(
+                        vuiVideoTempPath,
+                        metadataVideoTempPath,
+                        maxContentLightLevelNits,
+                        maxFrameAverageLightLevelNits,
+                        settings.MasteringMaxNits,
+                        settings.MasteringMinNits,
+                        line => Debug.WriteLine(line));
+                    finalVideoTempPath = metadataVideoTempPath;
+                }
+                else
+                {
+                    finalVideoTempPath = vuiVideoTempPath;
+                }
+
+                string fpsStr = Math.Max(1, videoInfo.FPS).ToString();
+                string muxArgs =
+                    $"-y -r {fpsStr} -i \"{finalVideoTempPath}\" -i \"{audioTempPath}\" " +
+                    "-map 0:v:0 -map 1:a:0 -c:v copy -c:a copy -tag:v hvc1 -movflags +faststart " +
+                    $"\"{outputPath}\"";
+                muxProcess = StartProcessWithoutInput(ffmpeg, muxArgs, line => muxError += line + Environment.NewLine);
+                muxProcess?.WaitForExit();
+
+                if (muxProcess != null && muxProcess.ExitCode != 0)
+                {
+                    throw new InvalidOperationException("HDR動画の音声・映像muxに失敗しました。" + Environment.NewLine + muxError);
+                }
             }
 
-            if (!File.Exists(vuiVideoTempPath) || new FileInfo(vuiVideoTempPath).Length <= 0)
-                throw new InvalidOperationException("HEVC VUI後処理で有効な一時ファイルが生成されませんでした。" + Environment.NewLine + vuiError);
-
-            // Inject the HDR10 static SEI after the VUI rewrite.
-            string metadataVideoTempPath = videoTempPath + ".hdr10.hevc";
-            Hdr10SeiInjector.Inject(
-                vuiVideoTempPath,
-                metadataVideoTempPath,
-                maxContentLightLevelNits,
-                maxFrameAverageLightLevelNits,
-                settings.MasteringMaxNits,
-                settings.MasteringMinNits,
-                line => Debug.WriteLine(line));
-
-            string muxArgs =
-                $"-y -i \"{metadataVideoTempPath}\" -i \"{audioTempPath}\" " +
-                "-map 0:v:0 -map 1:a:0 -c:v copy -c:a copy -tag:v hvc1 -movflags +faststart " +
-                $"\"{outputPath}\"";
-            muxProcess = StartProcessWithoutInput(ffmpeg, muxArgs, line => muxError += line + Environment.NewLine);
-            muxProcess?.WaitForExit();
-
-            if (muxProcess != null && muxProcess.ExitCode != 0)
-            {
-                throw new InvalidOperationException("HDR動画の音声・映像muxに失敗しました。" + Environment.NewLine + muxError);
-            }
-
-            try { File.Delete(vuiVideoTempPath); } catch { }
-            try { File.Delete(metadataVideoTempPath); } catch { }
-            Debug.WriteLine($"[HDRInjector][HDRWriter] HDR10 metadata applied: MaxCLL={maxContentLightLevelNits:0.##} nits, MaxFALL={maxFrameAverageLightLevelNits:0.##} nits");
-            Debug.WriteLine($"[HDRInjector][HDRWriter] Output completed: {outputPath}");
-            if (perfFrameCount > 0)
-            {
-                double scale = 1000.0 / Stopwatch.Frequency;
-                Debug.WriteLine(
-                    $"[HDRInjector][HDRPerf][Export] FINAL frames={perfFrameCount}, " +
-                    $"avg/frame copy+map={perfCopyMapTicks * scale / perfFrameCount:0.00}ms, " +
-                    $"convert={perfConvertTicks * scale / perfFrameCount:0.00}ms, " +
-                    $"unmap={perfUnmapTicks * scale / perfFrameCount:0.00}ms, " +
-                    $"write={perfWriteTicks * scale / perfFrameCount:0.00}ms, " +
-                    $"total={perfTotalTicks * scale / perfFrameCount:0.00}ms, " +
-                    $"GPU(copyIn={perfGpuCopyInputTicks * scale / perfFrameCount:0.00}ms, " +
-                    $"CB={perfGpuConstantBufferTicks * scale / perfFrameCount:0.00}ms, " +
-                    $"dispatch={perfGpuDispatchTicks * scale / perfFrameCount:0.00}ms, " +
-                    $"unbind={perfGpuUnbindTicks * scale / perfFrameCount:0.00}ms, " +
-                    $"copyStage={perfGpuCopyToStagingTicks * scale / perfFrameCount:0.00}ms, " +
-                    $"gpuTotal={perfGpuTotalTicks * scale / perfFrameCount:0.00}ms, " +
-                    $"map={perfGpuMapOutputTicks * scale / perfFrameCount:0.00}ms, " +
-                    $"pack={perfGpuCpuPackTicks * scale / perfFrameCount:0.00}ms)");
-            }
+            int audioKbps = Math.Clamp(settings.AudioBitrateKbps, 32, 576);
+            HdrVideoWriterSettings.LastExportSummary =
+                $"前回書き出し: {selectedVideoEncoder} ({(isHlg ? "HLG" : "PQ")}) / 音声 {audioKbps} kbps / MaxCLL {MathF.Round(maxContentLightLevelNits):0} nit / MaxFALL {MathF.Round(maxFrameAverageLightLevelNits):0} nit";
+            Debug.WriteLine($"[HDRInjector][HDRWriter] {HdrVideoWriterSettings.LastExportSummary}");
+            Debug.WriteLine($"[HDRInjector][HDRWriter] Output completed ({(isHlg ? "HLG" : "PQ")}, {selectedVideoEncoder}): {outputPath}");
         }
         finally
         {
@@ -1086,10 +1128,10 @@ public sealed class HdrVideoFileWriter : IVideoFileWriter3, IVideoFileWriter2, I
             try { audioProcess?.Dispose(); } catch { }
             try { muxProcess?.Dispose(); } catch { }
             try { gpuConverter?.Dispose(); } catch { }
-        try { staging?.Dispose(); } catch { }
+            try { staging?.Dispose(); } catch { }
             try { if (File.Exists(videoTempPath)) File.Delete(videoTempPath); } catch { }
-            try { if (File.Exists(videoTempPath + ".vui.hevc")) File.Delete(videoTempPath + ".vui.hevc"); } catch { }
-            try { if (File.Exists(videoTempPath + ".hdr10.hevc")) File.Delete(videoTempPath + ".hdr10.hevc"); } catch { }
+            try { if (File.Exists(vuiVideoTempPath)) File.Delete(vuiVideoTempPath); } catch { }
+            try { if (File.Exists(metadataVideoTempPath)) File.Delete(metadataVideoTempPath); } catch { }
             try { if (File.Exists(audioTempPath)) File.Delete(audioTempPath); } catch { }
         }
     }

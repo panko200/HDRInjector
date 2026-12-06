@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
@@ -74,12 +74,10 @@
     <None Remove="Shaders\SrgbToLinearShader.cso" />
     <None Remove="Shaders\HdrToneMappingShader.cso" />
     <None Remove="Shaders\HdrExportColorConvertCS.cso" />
-    <None Remove="Shaders\HdrP010ProbeCS.cso" />
     <None Remove="Shaders\HdrP010ToRgbCS.cso" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <EmbeddedResource Include="Shaders\HdrP010ToRgbCS.hlsl" />
+    <None Remove="Shaders\HdrToSdrConvertCS.cso" />
+    <None Remove="Shaders\SdrToHdrExpandShader.cso" />
+    <None Remove="Shaders\HdrToSdrEffectShader.cso" />
   </ItemGroup>
 
   <ItemGroup>
@@ -88,8 +86,10 @@
     <EmbeddedResource Include="Shaders\SrgbToLinearShader.cso" />
     <EmbeddedResource Include="Shaders\HdrToneMappingShader.cso" />
     <EmbeddedResource Include="Shaders\HdrExportColorConvertCS.cso" />
-    <EmbeddedResource Include="Shaders\HdrP010ProbeCS.cso" />
     <EmbeddedResource Include="Shaders\HdrP010ToRgbCS.cso" />
+    <EmbeddedResource Include="Shaders\HdrToSdrConvertCS.cso" />
+    <EmbeddedResource Include="Shaders\SdrToHdrExpandShader.cso" />
+    <EmbeddedResource Include="Shaders\HdrToSdrEffectShader.cso" />
   </ItemGroup>
 
   <Target Name="ShaderBuild" BeforeTargets="BeforeBuild">
@@ -98,8 +98,10 @@
     <Exec Command="&quot;C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\fxc.exe&quot; /T ps_5_0 /E main /Fo &quot;$(MSBuildProjectDirectory)\Shaders\SrgbToLinearShader.cso&quot; &quot;$(MSBuildProjectDirectory)\Shaders\SrgbToLinearShader.hlsl&quot;" />
     <Exec Command="&quot;C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\fxc.exe&quot; /T ps_5_0 /E main /Fo &quot;$(MSBuildProjectDirectory)\Shaders\HdrToneMappingShader.cso&quot; &quot;$(MSBuildProjectDirectory)\Shaders\HdrToneMappingShader.hlsl&quot;" />
     <Exec Command="&quot;C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\fxc.exe&quot; /T cs_5_0 /E main /Fo &quot;$(MSBuildProjectDirectory)\Shaders\HdrExportColorConvertCS.cso&quot; &quot;$(MSBuildProjectDirectory)\Shaders\HdrExportColorConvertCS.hlsl&quot;" />
-    <Exec Command="&quot;C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\fxc.exe&quot; /T cs_5_0 /E main /Fo &quot;$(MSBuildProjectDirectory)\Shaders\HdrP010ProbeCS.cso&quot; &quot;$(MSBuildProjectDirectory)\Shaders\HdrP010ProbeCS.hlsl&quot;" />
     <Exec Command="&quot;C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\fxc.exe&quot; /T cs_5_0 /E main /Fo &quot;$(MSBuildProjectDirectory)\Shaders\HdrP010ToRgbCS.cso&quot; &quot;$(MSBuildProjectDirectory)\Shaders\HdrP010ToRgbCS.hlsl&quot;" />
+    <Exec Command="&quot;C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\fxc.exe&quot; /T cs_5_0 /E main /Fo &quot;$(MSBuildProjectDirectory)\Shaders\HdrToSdrConvertCS.cso&quot; &quot;$(MSBuildProjectDirectory)\Shaders\HdrToSdrConvertCS.hlsl&quot;" />
+    <Exec Command="&quot;C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\fxc.exe&quot; /T ps_5_0 /E main /Fo &quot;$(MSBuildProjectDirectory)\Shaders\SdrToHdrExpandShader.cso&quot; &quot;$(MSBuildProjectDirectory)\Shaders\SdrToHdrExpandShader.hlsl&quot;" />
+    <Exec Command="&quot;C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\fxc.exe&quot; /T ps_5_0 /E main /Fo &quot;$(MSBuildProjectDirectory)\Shaders\HdrToSdrEffectShader.cso&quot; &quot;$(MSBuildProjectDirectory)\Shaders\HdrToSdrEffectShader.hlsl&quot;" />
   </Target>
 
   <Target Name="PostBuild" AfterTargets="PostBuildEvent">

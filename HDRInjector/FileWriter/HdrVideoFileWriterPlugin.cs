@@ -16,7 +16,7 @@ namespace HDRInjector.FileWriter;
 /// </summary>
 public sealed class HdrVideoFileWriterPlugin : IVideoFileWriterPlugin, IPlugin
 {
-    public string Name => "HDR10 動画出力 (HEVC Main10 / BT.2020 PQ)";
+    public string Name => "HDR10 / HLG 動画出力 (HEVC Main10 / BT.2020)";
 
     public VideoFileWriterOutputPath OutputPathMode => VideoFileWriterOutputPath.File;
 

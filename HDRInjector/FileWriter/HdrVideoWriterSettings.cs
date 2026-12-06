@@ -2,14 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media;
+using HDRInjector.Settings;
 using YukkuriMovieMaker.Plugin;
-using YukkuriMovieMaker.Settings;
 
 namespace HDRInjector.FileWriter;
 
 /// <summary>
-/// HDR10 writer settings persisted through YMM4's SettingsBase system.
+/// HDR10 / HLG writer settings persisted through YMM4's SettingsBase system.
 /// </summary>
 public sealed class HdrVideoWriterSettings : SettingsBase<HdrVideoWriterSettings>
 {
@@ -17,28 +16,24 @@ public sealed class HdrVideoWriterSettings : SettingsBase<HdrVideoWriterSettings
 
     public override string Name => "HDR10 出力設定";
 
-    // The actual settings view is supplied by the video writer plugin because
-    // YMM4 invokes it in the export dialog with VideoInfo/length context.
     public override bool HasSettingView => false;
 
     public override object? SettingView => null;
 
     public override void Initialize()
     {
-        // No migration is required yet. SettingsBase calls this when loading
-        // the persisted settings, so keeping this override explicit satisfies
-        // the abstract contract and leaves current values unchanged.
     }
 
     private string nvencPreset = "p5";
     private int qp = 20;
     private double masteringMaxNits = 1000.0;
     private double masteringMinNits = 0.0001;
+    private HdrOutputTransfer transferFunction = HdrOutputTransfer.Pq;
+    private HdrVideoCodec videoCodec = HdrVideoCodec.Hevc;
+    private int audioBitrateKbps = 192;
 
-    /// <summary>
-    /// Compatibility alias so the existing writer/plugin code can keep using Current.
-    /// This points at YMM4's persisted Default instance rather than a transient object.
-    /// </summary>
+    public static string LastExportSummary { get; internal set; } = string.Empty;
+
     public static HdrVideoWriterSettings Current => SettingsBase<HdrVideoWriterSettings>.Default;
 
     public string NvencPreset
@@ -63,6 +58,24 @@ public sealed class HdrVideoWriterSettings : SettingsBase<HdrVideoWriterSettings
     {
         get => masteringMinNits;
         set => Set(ref masteringMinNits, Math.Clamp(value, 0.00001, 10.0), nameof(MasteringMinNits));
+    }
+
+    public HdrOutputTransfer TransferFunction
+    {
+        get => transferFunction;
+        set => Set(ref transferFunction, value, nameof(TransferFunction));
+    }
+
+    public HdrVideoCodec VideoCodec
+    {
+        get => videoCodec;
+        set => Set(ref videoCodec, value, nameof(VideoCodec));
+    }
+
+    public int AudioBitrateKbps
+    {
+        get => audioBitrateKbps;
+        set => Set(ref audioBitrateKbps, Math.Clamp(value, 32, 576), nameof(AudioBitrateKbps));
     }
 
     private static readonly IReadOnlyDictionary<string, (string NvencPreset, int Qp, string Description)> QualityPresets =
@@ -205,12 +218,40 @@ public sealed class HdrVideoWriterSettings : SettingsBase<HdrVideoWriterSettings
         };
         AddLabeled(panel, "Mastering Display 最小輝度 (nit)", minNits);
 
+        var transferCombo = HdrInjectorSettingsView.CreateEnumComboBox(
+            HdrInjectorSettingsView.TransferOptions,
+            nameof(TransferFunction),
+            Current);
+        AddLabeled(panel, "伝達関数 (PQ / HLG)", transferCombo);
+
+        var codecCombo = HdrInjectorSettingsView.CreateEnumComboBox(
+            HdrInjectorSettingsView.VideoCodecOptions,
+            nameof(VideoCodec),
+            Current);
+        AddLabeled(panel, "映像コーデック (HEVC / AV1 10-bit)", codecCombo);
+
+        var audioBitrateCombo = HdrInjectorSettingsView.CreateEnumComboBox(
+            HdrInjectorSettingsView.AudioBitrateOptions,
+            nameof(AudioBitrateKbps),
+            Current);
+        AddLabeled(panel, "音声ビットレート (AAC)", audioBitrateCombo);
+
+        var sdrWhiteCombo = HdrInjectorSettingsView.CreateEnumComboBox(
+            HdrInjectorSettingsView.SdrWhiteModeOptions,
+            nameof(HdrInjectorSettings.ExportSdrWhiteMode),
+            HdrInjectorSettings.Default);
+        AddLabeled(panel, "SDR 基準白輝度", sdrWhiteCombo);
+
+        string summaryText = "MaxCLL / MaxFALL: PQ出力時は書き出し中に自動計測してSEIへ埋め込み\n色域: BT.2020 / 白色点: D65";
+        if (!string.IsNullOrWhiteSpace(LastExportSummary))
+            summaryText += "\n" + LastExportSummary;
+
         var info = new TextBlock
         {
-            Text = "MaxCLL / MaxFALL: 書き出し中にフレームから自動計測\n色域: BT.2020 / 白色点: D65",
+            Text = summaryText,
             TextWrapping = TextWrapping.Wrap,
             Foreground = SystemColors.GrayTextBrush,
-            Margin = new Thickness(0, 2, 0, 0)
+            Margin = new Thickness(0, 6, 0, 0)
         };
         panel.Children.Add(info);
 

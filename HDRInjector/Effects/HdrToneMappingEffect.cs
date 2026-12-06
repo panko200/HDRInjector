@@ -33,6 +33,18 @@ public class HdrToneMappingEffect : VideoEffectBase
     [AnimationSlider("F0", "%", 0.0, 200.0)]
     public Animation Saturation { get; } = new Animation(100.0, 0.0, 200.0);
 
+    [Display(Name = "色温度 (暖色/寒色)", Description = "白バランス・雰囲気の色温度調整 (-100: 寒色 〜 +100: 暖色)", Order = 50)]
+    [AnimationSlider("F0", "", -100.0, 100.0)]
+    public Animation Temperature { get; } = new Animation(0.0, -100.0, 100.0);
+
+    [Display(Name = "ハイライトロールオフ (%)", Description = "明るい部分の階調を滑らかに抑える強さ (0: 無効 〜 100%)", Order = 60)]
+    [AnimationSlider("F0", "%", 0.0, 100.0)]
+    public Animation HighlightRolloff { get; } = new Animation(0.0, 0.0, 100.0);
+
+    [Display(Name = "最大輝度リミッター (nit)", Description = "ピーク輝度の上限を制限 (0: 無制限 / 例: 400〜1000 nit)", Order = 70)]
+    [AnimationSlider("F0", "nit", 0.0, 4000.0)]
+    public Animation MaxLuminanceNits { get; } = new Animation(0.0, 0.0, 4000.0);
+
     public override IEnumerable<string> CreateExoVideoFilters(int keyFrameIndex, ExoOutputDescription exoOutputDescription)
     {
         return Array.Empty<string>();
@@ -44,6 +56,9 @@ public class HdrToneMappingEffect : VideoEffectBase
         yield return Gamma;
         yield return Contrast;
         yield return Saturation;
+        yield return Temperature;
+        yield return HighlightRolloff;
+        yield return MaxLuminanceNits;
     }
 
     public override IVideoEffectProcessor CreateVideoEffect(IGraphicsDevicesAndContext devices)
@@ -61,6 +76,10 @@ public class HdrToneMappingEffectProcessor : VideoEffectProcessorBase
     private double lastGamma;
     private double lastContrast;
     private double lastSaturation;
+    private double lastTemperature;
+    private double lastHighlightRolloff;
+    private double lastMaxLuminanceNits;
+    private float lastSdrWhiteNits;
 
     public HdrToneMappingEffectProcessor(IGraphicsDevicesAndContext devices, HdrToneMappingEffect item) : base(devices)
     {
@@ -104,19 +123,33 @@ public class HdrToneMappingEffectProcessor : VideoEffectProcessorBase
         double gamma = item.Gamma.GetValue(frame, length, fps);
         double contrast = item.Contrast.GetValue(frame, length, fps) / 100.0;
         double sat = item.Saturation.GetValue(frame, length, fps) / 100.0;
+        double temperature = item.Temperature.GetValue(frame, length, fps);
+        double rolloff = item.HighlightRolloff.GetValue(frame, length, fps) / 100.0;
+        double maxNits = item.MaxLuminanceNits.GetValue(frame, length, fps);
+        float sdrWhiteNits = HdrPreviewManager.GetActiveSdrWhiteNits();
 
         if (isFirstUpdate || Math.Abs(lastExposure - exposure) > 0.001 || Math.Abs(lastGamma - gamma) > 0.001 ||
-            Math.Abs(lastContrast - contrast) > 0.001 || Math.Abs(lastSaturation - sat) > 0.001)
+            Math.Abs(lastContrast - contrast) > 0.001 || Math.Abs(lastSaturation - sat) > 0.001 ||
+            Math.Abs(lastTemperature - temperature) > 0.01 || Math.Abs(lastHighlightRolloff - rolloff) > 0.001 ||
+            Math.Abs(lastMaxLuminanceNits - maxNits) > 0.1 || MathF.Abs(lastSdrWhiteNits - sdrWhiteNits) > 0.1f)
         {
             toneMapShader.Exposure = (float)exposure;
             toneMapShader.Gamma = (float)gamma;
             toneMapShader.Contrast = (float)contrast;
             toneMapShader.Saturation = (float)sat;
+            toneMapShader.Temperature = (float)temperature;
+            toneMapShader.HighlightRolloff = (float)rolloff;
+            toneMapShader.MaxLuminanceNits = (float)maxNits;
+            toneMapShader.SdrWhiteNits = sdrWhiteNits;
 
             lastExposure = exposure;
             lastGamma = gamma;
             lastContrast = contrast;
             lastSaturation = sat;
+            lastTemperature = temperature;
+            lastHighlightRolloff = rolloff;
+            lastMaxLuminanceNits = maxNits;
+            lastSdrWhiteNits = sdrWhiteNits;
             isFirstUpdate = false;
         }
 

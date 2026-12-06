@@ -115,16 +115,14 @@ internal sealed class HdrExportGpuConverter : IDisposable
         stagingDesc.CPUAccessFlags = CpuAccessFlags.Read;
         staging = device.CreateTexture2D(stagingDesc);
 
-        Console.WriteLine($"[HDRInjector][HDRPerf][GPU] resources created {width}x{height}");
+        Debug.WriteLine($"[HDRInjector][HDRPerf][GPU] resources created {width}x{height}");
     }
 
-    public void Convert(ID3D11Texture2D source, float sdrWhiteScale)
+    public void Convert(ID3D11Texture2D source, float sdrWhiteScale, int transferMode = 0)
     {
         if (source == null)
             throw new ArgumentNullException(nameof(source));
 
-        // IMPORTANT: get fresh wrappers for the current frame. Do not keep the Device /
-        // DeviceContext wrapper returned by a previous frame's source texture.
         var device = source.Device ?? throw new InvalidOperationException("Source texture device is unavailable.");
         var context = device.ImmediateContext ?? throw new InvalidOperationException("D3D11 immediate context is unavailable.");
 
@@ -141,7 +139,10 @@ internal sealed class HdrExportGpuConverter : IDisposable
         var mapped = context.Map(constantBuffer, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
         try
         {
-            Marshal.WriteInt32(mapped.DataPointer, BitConverter.SingleToInt32Bits(Math.Max(0.01f, sdrWhiteScale)));
+            Marshal.WriteInt32(mapped.DataPointer, 0, BitConverter.SingleToInt32Bits(Math.Max(0.01f, sdrWhiteScale)));
+            Marshal.WriteInt32(mapped.DataPointer, 4, BitConverter.SingleToInt32Bits((float)transferMode));
+            Marshal.WriteInt32(mapped.DataPointer, 8, 0);
+            Marshal.WriteInt32(mapped.DataPointer, 12, 0);
         }
         finally
         {

@@ -47,7 +47,10 @@ internal class HdrGlowCustomEffect : D2D1CustomShaderEffectBase
     public float DitherStrength { set => SetValue((int)Props.DitherStrength, value); }
     public bool ClampAlpha { set => SetValue((int)Props.ClampAlpha, value ? 1.0f : 0.0f); }
 
-    public HdrGlowCustomEffect(IGraphicsDevicesAndContext devices) : base(Create<EffectImpl>(devices)) { }
+    public HdrGlowCustomEffect(IGraphicsDevicesAndContext devices) : base(Create<EffectImpl>(devices))
+    {
+        Patches.DrawingEffectClampPatch.SetPrecision16Float(this);
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ConstantBuffer

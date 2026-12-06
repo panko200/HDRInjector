@@ -11,8 +11,8 @@ using YukkuriMovieMaker.Player.Video;
 namespace HDRInjector.Effects;
 
 /// <summary>
-/// YMM4's normal SDR (sRGB/Rec.709 transfer curve) image to linear RGB.
-/// Used only at the SDR -> float HDR render-target boundary.
+/// YMM4's normal SDR (sRGB/Rec.709 transfer curve) image to linear RGB,
+/// supporting real-time HDR / SDR tone-map preview / luminance heatmap modes.
 /// </summary>
 internal sealed class SrgbToLinearCustomEffect : D2D1CustomShaderEffectBase
 {
@@ -21,19 +21,52 @@ internal sealed class SrgbToLinearCustomEffect : D2D1CustomShaderEffectBase
         set => SetValue((int)Props.SdrWhiteScale, Math.Max(0.01f, value));
     }
 
+    public float PreviewMode
+    {
+        set => SetValue((int)Props.PreviewMode, value);
+    }
+
+    public float ToneMapOp
+    {
+        set => SetValue((int)Props.ToneMapOp, value);
+    }
+
+    public float SourcePeakNits
+    {
+        set => SetValue((int)Props.SourcePeakNits, Math.Clamp(value, 250.0f, 10000.0f));
+    }
+
+    public float ExposureEv
+    {
+        set => SetValue((int)Props.ExposureEv, Math.Clamp(value, -4.0f, 4.0f));
+    }
+
     private enum Props
     {
-        SdrWhiteScale,
+        SdrWhiteScale = 0,
+        PreviewMode = 1,
+        ToneMapOp = 2,
+        SourcePeakNits = 3,
+        ExposureEv = 4,
     }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ConstantBuffer
     {
         public float SdrWhiteScale;
-        public Vector3 Padding;
+        public float PreviewMode;
+        public float ToneMapOp;
+        public float SourcePeakNits;
+        public float ExposureEv;
+        public float Padding0;
+        public float Padding1;
+        public float Padding2;
     }
 
-    public SrgbToLinearCustomEffect(IGraphicsDevicesAndContext devices) : base(Create<EffectImpl>(devices)) { }
+    public SrgbToLinearCustomEffect(IGraphicsDevicesAndContext devices) : base(Create<EffectImpl>(devices))
+    {
+        Patches.DrawingEffectClampPatch.SetPrecision16Float(this);
+    }
 
     [CustomEffect(1)]
     private sealed class EffectImpl : D2D1CustomShaderEffectImplBase<EffectImpl>
@@ -77,7 +110,10 @@ internal sealed class SrgbToLinearCustomEffect : D2D1CustomShaderEffectBase
         private ConstantBuffer constants = new()
         {
             SdrWhiteScale = 1.0f,
-            Padding = Vector3.Zero
+            PreviewMode = 0.0f,
+            ToneMapOp = 0.0f,
+            SourcePeakNits = 1000.0f,
+            ExposureEv = 0.0f,
         };
 
         [CustomEffectProperty(PropertyType.Float, (int)Props.SdrWhiteScale)]
@@ -87,6 +123,50 @@ internal sealed class SrgbToLinearCustomEffect : D2D1CustomShaderEffectBase
             set
             {
                 constants.SdrWhiteScale = Math.Max(0.01f, value);
+                UpdateConstants();
+            }
+        }
+
+        [CustomEffectProperty(PropertyType.Float, (int)Props.PreviewMode)]
+        public float PreviewMode
+        {
+            get => constants.PreviewMode;
+            set
+            {
+                constants.PreviewMode = value;
+                UpdateConstants();
+            }
+        }
+
+        [CustomEffectProperty(PropertyType.Float, (int)Props.ToneMapOp)]
+        public float ToneMapOp
+        {
+            get => constants.ToneMapOp;
+            set
+            {
+                constants.ToneMapOp = value;
+                UpdateConstants();
+            }
+        }
+
+        [CustomEffectProperty(PropertyType.Float, (int)Props.SourcePeakNits)]
+        public float SourcePeakNits
+        {
+            get => constants.SourcePeakNits;
+            set
+            {
+                constants.SourcePeakNits = Math.Clamp(value, 250.0f, 10000.0f);
+                UpdateConstants();
+            }
+        }
+
+        [CustomEffectProperty(PropertyType.Float, (int)Props.ExposureEv)]
+        public float ExposureEv
+        {
+            get => constants.ExposureEv;
+            set
+            {
+                constants.ExposureEv = Math.Clamp(value, -4.0f, 4.0f);
                 UpdateConstants();
             }
         }

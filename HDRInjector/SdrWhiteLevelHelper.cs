@@ -20,18 +20,35 @@ internal static class SdrWhiteLevelHelper
     private const uint DisplayConfigDeviceInfoGetSdrWhiteLevel = 11;
     private const uint DisplayConfigPathActive = 0x00000001;
 
+    private const uint MonitorDefaultToPrimary = 0x00000001;
+    private const uint MonitorDefaultToNearest = 0x00000002;
+
     private static readonly ConcurrentDictionary<nint, CacheEntry> Cache = new();
 
     private readonly record struct CacheEntry(float Scale, long Timestamp);
 
-    public static float GetScaleForWindow(IntPtr hwnd)
+    public static float GetScaleForPrimaryMonitor()
     {
-        Debug.WriteLine($"[HDRInjector][SDRWhite] GetScaleForWindow invoked hwnd=0x{hwnd.ToInt64():X}");
-        if (hwnd == IntPtr.Zero)
+        try
         {
-            Debug.WriteLine("[HDRInjector][SDRWhite] hwnd is zero; using scale=1.0");
+            IntPtr hwnd = GetActiveMainWindowHandle();
+            if (hwnd != IntPtr.Zero)
+                return GetScaleForWindow(hwnd);
+
+            IntPtr monitor = MonitorFromPoint(new POINTL { x = 0, y = 0 }, MonitorDefaultToPrimary);
+            return GetScaleForMonitor(monitor);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[HDRInjector][SDRWhite] Primary monitor query failed; using 1.0. {ex.Message}");
             return 1.0f;
         }
+    }
+
+    public static float GetScaleForWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+            return 1.0f;
 
         long now = Environment.TickCount64;
         if (Cache.TryGetValue(hwnd, out var cached) && now - cached.Timestamp < 1000)
@@ -41,11 +58,15 @@ internal static class SdrWhiteLevelHelper
         {
             bool ok = TryGetScaleForWindow(hwnd, out float nits);
             float scale = ok ? nits / 80.0f : 1.0f;
+            bool changed = !Cache.TryGetValue(hwnd, out var prev) || MathF.Abs(prev.Scale - scale) > 0.0001f;
             Cache[hwnd] = new CacheEntry(scale, now);
-            if (ok)
-                Debug.WriteLine($"[HDRInjector][SDRWhite] hwnd=0x{hwnd.ToInt64():X} SDRWhite={nits:0.##} nits, scale={scale:0.####}");
-            else
-                Debug.WriteLine($"[HDRInjector][SDRWhite] hwnd=0x{hwnd.ToInt64():X} SDR white target not found; using scale=1.0");
+            if (changed)
+            {
+                if (ok)
+                    Debug.WriteLine($"[HDRInjector][SDRWhite] hwnd=0x{hwnd.ToInt64():X} SDRWhite={nits:0.##} nits, scale={scale:0.####}");
+                else
+                    Debug.WriteLine($"[HDRInjector][SDRWhite] hwnd=0x{hwnd.ToInt64():X} SDR white target not found; using scale=1.0");
+            }
             return scale;
         }
         catch (Exception ex)
@@ -56,11 +77,69 @@ internal static class SdrWhiteLevelHelper
         }
     }
 
+    private static float GetScaleForMonitor(IntPtr monitor)
+    {
+        if (monitor == IntPtr.Zero)
+            return 1.0f;
+
+        long now = Environment.TickCount64;
+        if (Cache.TryGetValue(monitor, out var cached) && now - cached.Timestamp < 1000)
+            return cached.Scale;
+
+        try
+        {
+            var info = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>() };
+            if (!GetMonitorInfo(monitor, ref info))
+                return 1.0f;
+
+            string gdiDeviceName = info.szDevice.TrimEnd('\0');
+            if (string.IsNullOrWhiteSpace(gdiDeviceName))
+                return 1.0f;
+
+            bool ok = TryGetSdrWhiteNitsForDevice(gdiDeviceName, out float nits);
+            float scale = ok ? nits / 80.0f : 1.0f;
+            Cache[monitor] = new CacheEntry(scale, now);
+            return scale;
+        }
+        catch
+        {
+            Cache[monitor] = new CacheEntry(1.0f, now);
+            return 1.0f;
+        }
+    }
+
+    private static IntPtr GetActiveMainWindowHandle()
+    {
+        try
+        {
+            var app = System.Windows.Application.Current;
+            if (app != null)
+            {
+                if (app.Dispatcher.CheckAccess())
+                {
+                    var win = app.MainWindow;
+                    if (win != null)
+                        return new System.Windows.Interop.WindowInteropHelper(win).Handle;
+                }
+            }
+        }
+        catch { }
+
+        return GetForegroundWindow();
+    }
+
     private static bool TryGetScaleForWindow(IntPtr hwnd, out float nits)
     {
         nits = 80.0f;
         if (!GetMonitorInfoForWindow(hwnd, out string gdiDeviceName))
             return false;
+
+        return TryGetSdrWhiteNitsForDevice(gdiDeviceName, out nits);
+    }
+
+    private static bool TryGetSdrWhiteNitsForDevice(string gdiDeviceName, out float nits)
+    {
+        nits = 80.0f;
 
         uint pathCount = 0;
         uint modeCount = 0;
@@ -138,7 +217,11 @@ internal static class SdrWhiteLevelHelper
         return !string.IsNullOrWhiteSpace(deviceName);
     }
 
-    private const uint MonitorDefaultToNearest = 0x00000002;
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr MonitorFromPoint(POINTL pt, uint dwFlags);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
